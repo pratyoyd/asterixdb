@@ -36,4 +36,6 @@ public interface OperatorAnnotations {
     String OP_COST_LOCAL = "OP_COST";
     String OP_LEFT_EXCHANGE_COST = "LEFT_EXCHANGE_COST";
     String OP_RIGHT_EXCHANGE_COST = "RIGHT_EXCHANGE_COST";
+    // Boolean: a hash join hands its probe output on after every probe input frame
+    String FLUSH_PROBE_OUTPUT = "FLUSH_PROBE_OUTPUT";
 }

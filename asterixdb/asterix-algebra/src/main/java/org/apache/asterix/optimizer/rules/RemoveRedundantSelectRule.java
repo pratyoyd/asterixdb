@@ -58,7 +58,8 @@ public class RemoveRedundantSelectRule implements IAlgebraicRewriteRule {
         SelectOperator select = (SelectOperator) op;
         // Skip PLAQUE-annotated selects
         if (Boolean.TRUE.equals(select.getAnnotations().get("plaque-filter"))
-                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-group-filter"))) {
+                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-group-filter"))
+                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-distinct"))) {
             return false;
         }
         ILogicalExpression cond = select.getCondition().getValue();

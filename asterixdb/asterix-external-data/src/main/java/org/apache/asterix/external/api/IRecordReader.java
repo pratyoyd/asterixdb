@@ -20,6 +20,7 @@ package org.apache.asterix.external.api;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.concurrent.Callable;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -100,5 +101,13 @@ public interface IRecordReader<T> extends Closeable {
 
     default void handleGenericEvent(ActiveManagerMessage event) {
         throw new IllegalStateException("unexpected generic event " + event);
+    }
+
+    /**
+     * The scan's "hand on what you have" call. A reader that drops rows (PLAQUE) may call it before each skip
+     * decision, so the rows it kept reach the operators that update the bound; the others ignore it. The call returns
+     * whether there were rows to hand on.
+     */
+    default void setEarlyFlush(Callable<Boolean> earlyFlush) {
     }
 }

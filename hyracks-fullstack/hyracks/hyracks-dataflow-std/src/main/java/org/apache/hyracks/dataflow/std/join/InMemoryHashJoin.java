@@ -201,6 +201,13 @@ public class InMemoryHashJoin {
         appender.write(writer, true);
     }
 
+    /** Hands the join results buffered so far to the writer and flushes it. */
+    public void flush(IFrameWriter writer) throws HyracksDataException {
+        if (appender.getTupleCount() > 0) {
+            appender.flush(writer);
+        }
+    }
+
     public void releaseMemory() throws HyracksDataException {
         int nFrames = buffers.size();
         // Frames assigned to the data table will be released here.

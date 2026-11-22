@@ -1192,6 +1192,29 @@ public class ExternalDataUtils {
                     String.valueOf(projectionInfo.isPlaqueScanIsMax()));
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FIELD, projectionInfo.getPlaqueScanField());
         }
+        if (projectionInfo.getPlaqueRowTestHandle() != null) {
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_HANDLE,
+                    projectionInfo.getPlaqueRowTestHandle());
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_IS_MAX,
+                    String.valueOf(projectionInfo.isPlaqueRowTestIsMax()));
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_FIELD,
+                    projectionInfo.getPlaqueRowTestField());
+        }
+        if (projectionInfo.isPlaqueScanFlush()) {
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FLUSH, "true");
+        }
+        if (projectionInfo.getPlaqueDistinctHandle() != null) {
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_HANDLE,
+                    projectionInfo.getPlaqueDistinctHandle());
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_FIELD,
+                    projectionInfo.getPlaqueDistinctField());
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_SET,
+                    projectionInfo.getPlaqueDistinctSet());
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_LEVEL,
+                    String.valueOf(projectionInfo.getPlaqueDistinctLevel()));
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_NOTINMAX,
+                    String.valueOf(projectionInfo.getPlaqueDistinctNotInMax()));
+        }
     }
 
     /**

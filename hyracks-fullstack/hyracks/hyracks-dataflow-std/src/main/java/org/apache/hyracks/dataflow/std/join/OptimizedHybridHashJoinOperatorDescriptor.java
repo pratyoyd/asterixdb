@@ -140,6 +140,8 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
     private final boolean isLeftOuter;
     private final IMissingWriterFactory[] nonMatchWriterFactories;
     private final IBuildSideObserverFactory buildSideObserverFactory;
+    private boolean flushProbeOutput;
+    private boolean logProbeFrames;
 
     private static final Logger LOGGER = LogManager.getLogger();
 
@@ -192,6 +194,18 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
         this.isLeftOuter = isLeftOuter;
         this.nonMatchWriterFactories = nonMatchWriterFactories;
         this.buildSideObserverFactory = buildSideObserverFactory;
+    }
+
+    /**
+     * When set, the probe hands its result frame on after every probe input frame instead of waiting for it to fill.
+     * Used by PLAQUE DISTINCT, whose observer above the join must see a value before the scan below tests for it.
+     */
+    public void setFlushProbeOutput(boolean flushProbeOutput) {
+        this.flushProbeOutput = flushProbeOutput;
+    }
+
+    public void setLogProbeFrames(boolean logProbeFrames) {
+        this.logProbeFrames = logProbeFrames;
     }
 
     @Override
@@ -412,6 +426,7 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
                 private FrameTupleAppender nullResultAppender = null;
                 private FrameTupleAccessor probeTupleAccessor;
                 private boolean failed = false;
+                private long probeFrames;
                 IOperatorStats stats = null;
 
                 @Override
@@ -426,7 +441,11 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
 
                 @Override
                 public void nextFrame(ByteBuffer buffer) throws HyracksDataException {
+                    probeFrames++;
                     state.hybridHJ.probe(buffer, writer);
+                    if (flushProbeOutput) {
+                        state.hybridHJ.flushProbeOutput(writer);
+                    }
                 }
 
                 @Override
@@ -440,6 +459,10 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
 
                 @Override
                 public void close() throws HyracksDataException {
+                    if (logProbeFrames) {
+                        LOGGER.warn("PLAQUE_JOIN_PROBE_STATS [job={}, partition={}] framesIn={}, flush={}",
+                                jobletCtx.getJobId(), partition, probeFrames, flushProbeOutput);
+                    }
                     if (failed) {
                         try {
                             // Clear temp files if fail() was called.

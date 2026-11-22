@@ -76,6 +76,7 @@ public class PlaqueFilterRuntimeFactory implements IPushRuntimeFactory {
             initAccessAppendRef(ctx);
             jobId = ctx.getJobletContext().getJobId();
             thresholdState = PlaqueThresholdRegistry.INSTANCE.getOrCreate(jobId, handle, isMax, strictComparison);
+            PlaqueThresholdRegistry.INSTANCE.openFilter(jobId);
             threadLocalComparator =
                     new AGenericAscBinaryComparatorFactory(BuiltinType.ANY, BuiltinType.ANY).createBinaryComparator();
             super.open();
@@ -117,21 +118,31 @@ public class PlaqueFilterRuntimeFactory implements IPushRuntimeFactory {
                     filteredTuples++;
                 }
             }
+            // Early send, as in the DISTINCT filter: a kept row may carry the value that completes the bound, and
+            // the scan below cannot skip a file whose bound ties with it until the aggregate has seen that row.
+            if (appender.getTupleCount() > 0) {
+                appender.flush(writer);
+            }
         }
 
         @Override
         public void close() throws HyracksDataException {
+            // The scan row-test counters live on the state that every partition of the job on this process shares;
+            // each partition reports and resets what has built up since the last report, so a job's lines add up.
             LOGGER.warning(String.format(
                     "PLAQUE_FILTER_STATS [job=%s, handle=%s, partition=%s] "
                             + "total=%d, passed=%d, filtered=%d, nullPassed=%d, "
-                            + "thresholdUninitTuples=%d, thresholdInitialized=%b, filterRate=%.4f%%",
+                            + "thresholdUninitTuples=%d, thresholdInitialized=%b, filterRate=%.4f%%, "
+                            + "scanRowsTested=%d, scanRowsDropped=%d, scanRowTestDeclines=%d",
                     jobId, handle, ctx.getTaskAttemptId(), totalTuples, passedTuples, filteredTuples, nullPassedTuples,
                     thresholdUninitializedTuples, thresholdState.isInitialized(),
-                    totalTuples > 0 ? (100.0 * filteredTuples / totalTuples) : 0.0));
+                    totalTuples > 0 ? (100.0 * filteredTuples / totalTuples) : 0.0,
+                    thresholdState.scanRowsTested.sumThenReset(), thresholdState.scanRowsDropped.sumThenReset(),
+                    thresholdState.scanRowTestDeclines.sumThenReset()));
             try {
                 super.close();
             } finally {
-                PlaqueThresholdRegistry.INSTANCE.removeJob(jobId);
+                PlaqueThresholdRegistry.INSTANCE.releaseFilter(jobId);
             }
         }
 

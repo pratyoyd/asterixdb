@@ -55,8 +55,7 @@ public class ConsolidateSelectsRule implements IAlgebraicRewriteRule {
             return false;
         }
         SelectOperator firstSelect = (SelectOperator) op;
-        if (Boolean.TRUE.equals(firstSelect.getAnnotations().get("plaque-filter"))
-                || Boolean.TRUE.equals(firstSelect.getAnnotations().get("plaque-group-filter"))) {
+        if (isPlaque(firstSelect)) {
             return false;
         }
 
@@ -73,8 +72,8 @@ public class ConsolidateSelectsRule implements IAlgebraicRewriteRule {
                 nextSelect = (AbstractLogicalOperator) selectParent.getInputs().get(0).getValue();
             } while (nextSelect.getOperatorTag() == LogicalOperatorTag.ASSIGN && OperatorPropertiesUtil
                     .isMovable(nextSelect) /* Select cannot be pushed through un-movable operators.*/);
-            // Stop if the child op is not a select.
-            if (nextSelect.getOperatorTag() != LogicalOperatorTag.SELECT) {
+            // Stop if the child op is not a select, or is a PLAQUE operator (which must stay a select of its own).
+            if (nextSelect.getOperatorTag() != LogicalOperatorTag.SELECT || isPlaque(nextSelect)) {
                 break;
             }
             // Remember the top-most op that we are not removing.
@@ -90,16 +89,11 @@ public class ConsolidateSelectsRule implements IAlgebraicRewriteRule {
 
             // Consolidate all following selects.
             do {
-                SelectOperator selectOp = (SelectOperator) nextSelect;
-                if (Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-filter"))
-                        || Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-group-filter"))) {
-                    break;
-                }
                 // Add the condition nextSelect to the new list of conjuncts.
                 conj.getArguments().add(((SelectOperator) nextSelect).getCondition());
                 selectParent = nextSelect;
                 nextSelect = (AbstractLogicalOperator) nextSelect.getInputs().get(0).getValue();
-            } while (nextSelect.getOperatorTag() == LogicalOperatorTag.SELECT);
+            } while (nextSelect.getOperatorTag() == LogicalOperatorTag.SELECT && !isPlaque(nextSelect));
 
             // Hook up the input of the top-most remaining op if necessary.
             if (topMostOp.getOperatorTag() == LogicalOperatorTag.ASSIGN || topMostOp == firstSelect) {
@@ -119,5 +113,11 @@ public class ConsolidateSelectsRule implements IAlgebraicRewriteRule {
         firstSelect.getCondition().setValue(conj);
         context.computeAndSetTypeEnvironmentForOperator(firstSelect);
         return true;
+    }
+
+    private static boolean isPlaque(AbstractLogicalOperator select) {
+        return Boolean.TRUE.equals(select.getAnnotations().get("plaque-filter"))
+                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-group-filter"))
+                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-distinct"));
     }
 }

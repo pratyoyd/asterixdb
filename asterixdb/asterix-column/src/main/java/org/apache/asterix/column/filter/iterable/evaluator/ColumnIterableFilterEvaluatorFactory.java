@@ -37,6 +37,10 @@ public class ColumnIterableFilterEvaluatorFactory implements IColumnIterableFilt
         this.evaluatorFactory = evaluatorFactory;
     }
 
+    public IScalarEvaluatorFactory getEvaluatorFactory() {
+        return evaluatorFactory;
+    }
+
     @Override
     public IColumnIterableFilterEvaluator create(ColumnFilterEvaluatorContext context) throws HyracksDataException {
         IScalarEvaluator evaluator = evaluatorFactory.createScalarEvaluator(context);

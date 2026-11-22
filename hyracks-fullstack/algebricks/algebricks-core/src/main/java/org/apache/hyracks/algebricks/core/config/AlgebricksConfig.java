@@ -69,5 +69,15 @@ public class AlgebricksConfig {
     public static final boolean PLAQUE_PROPAGATION_DEFAULT = true;
     public static final int PLAQUE_PROPAGATION_INTERVAL_DEFAULT = 5000;
     public static final boolean PLAQUE_PUSH_THROUGH_JOIN_DEFAULT = true;
+    // MAX/MIN: drop a row that cannot beat the best value inside the scan
+    public static final boolean PLAQUE_ROW_FILTER_DEFAULT = true;
+    // A scan whose row filter drops rows hands on what it kept before each skip decision (leaf, file)
+    public static final boolean PLAQUE_SCAN_FLUSH_DEFAULT = true;
     public static final int PLAQUE_EAGER_BATCH_SIZE_DEFAULT = 32;
+    // seen-set of the DISTINCT filter: hash | flat | roaring
+    public static final String PLAQUE_DISTINCT_SET_DEFAULT = "roaring";
+    // 0 observer only, 1 + tuple filter at the scan, 2 + file skip by range, 3 + row-group skip by dictionary
+    public static final int PLAQUE_DISTINCT_LEVEL_DEFAULT = 4;
+    public static final int PLAQUE_DISTINCT_NOTINMAX_DEFAULT = 10_000;
+    public static final String PLAQUE_DISTINCT_FLUSH_DEFAULT = "fj";
 }

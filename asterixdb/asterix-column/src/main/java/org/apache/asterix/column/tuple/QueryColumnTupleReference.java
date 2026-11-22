@@ -36,6 +36,7 @@ import org.apache.asterix.column.operation.query.QueryColumnMetadata;
 import org.apache.asterix.column.values.IColumnValuesReader;
 import org.apache.asterix.column.values.reader.PrimitiveColumnValuesReader;
 import org.apache.hyracks.api.exceptions.HyracksDataException;
+import org.apache.hyracks.api.util.HyracksThrowingAction;
 import org.apache.hyracks.data.std.api.IValueReference;
 import org.apache.hyracks.storage.am.lsm.btree.column.api.IColumnBufferProvider;
 import org.apache.hyracks.storage.am.lsm.btree.column.api.IColumnReadMultiPageOp;
@@ -46,6 +47,7 @@ import org.apache.hyracks.storage.am.lsm.btree.column.impls.btree.ColumnBTreeRea
 public final class QueryColumnTupleReference extends AbstractAsterixColumnTupleReference {
     private final ColumnAssembler assembler;
     private final IColumnFilterEvaluator rangeFilterEvaluator;
+    private final HyracksThrowingAction earlyFlush;
     private final List<IColumnRangeFilterValueAccessor> filterValueAccessors;
     private final IColumnIterableFilterEvaluator columnFilterEvaluator;
     private final IFilterApplier filterApplier;
@@ -59,6 +61,7 @@ public final class QueryColumnTupleReference extends AbstractAsterixColumnTupleR
         assembler = columnMetadata.getAssembler();
 
         rangeFilterEvaluator = columnMetadata.getRangeFilterEvaluator();
+        earlyFlush = columnMetadata.getEarlyFlush();
         filterValueAccessors = columnMetadata.getFilterValueAccessors();
 
         columnFilterEvaluator = columnMetadata.getColumnFilterEvaluator();
@@ -92,6 +95,10 @@ public final class QueryColumnTupleReference extends AbstractAsterixColumnTupleR
 
     @Override
     protected boolean startNewPage(int numberOfTuples) throws HyracksDataException {
+        if (earlyFlush != null) {
+            // PLAQUE: hand on the rows kept so far, so the bound this leaf's skip decision reads includes them
+            earlyFlush.run();
+        }
         //Skip to filters
         frame.skipColumnOffsets();
         //Set filters' values

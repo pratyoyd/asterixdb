@@ -449,6 +449,21 @@ public class ExternalDataConstants {
         public static final String PLAQUE_SCAN_HANDLE = "plaqueScanHandle";
         public static final String PLAQUE_SCAN_IS_MAX = "plaqueScanIsMax";
         public static final String PLAQUE_SCAN_FIELD = "plaqueScanField";
+        // PLAQUE MAX/MIN row test inside the reader: threshold handle, direction and column, set by the compiler
+        public static final String PLAQUE_ROW_TEST_HANDLE = "plaqueRowTestHandle";
+        public static final String PLAQUE_ROW_TEST_IS_MAX = "plaqueRowTestIsMax";
+        public static final String PLAQUE_ROW_TEST_FIELD = "plaqueRowTestField";
+        // PLAQUE scan flush: the reader hands on what it kept before each file it opens (compiler.plaque.scanflush)
+        public static final String PLAQUE_SCAN_FLUSH = "plaqueScanFlush";
+        // PLAQUE DISTINCT filter: seen-set handle, column, seen-set kind and level, set by the compiler per query;
+        // min and max are the column's bounds over the whole scan, added at scan planning when the manifests have them
+        public static final String PLAQUE_DISTINCT_HANDLE = "plaqueDistinctHandle";
+        public static final String PLAQUE_DISTINCT_FIELD = "plaqueDistinctField";
+        public static final String PLAQUE_DISTINCT_SET = "plaqueDistinctSet";
+        public static final String PLAQUE_DISTINCT_LEVEL = "plaqueDistinctLevel";
+        public static final String PLAQUE_DISTINCT_NOTINMAX = "plaqueDistinctNotInMax";
+        public static final String PLAQUE_DISTINCT_MIN = "plaqueDistinctMin";
+        public static final String PLAQUE_DISTINCT_MAX = "plaqueDistinctMax";
 
         public static final String DECIMAL_TO_DOUBLE = "decimal-to-double";
         public static final String TIMESTAMP_AS_LONG = "timestamp-to-long";

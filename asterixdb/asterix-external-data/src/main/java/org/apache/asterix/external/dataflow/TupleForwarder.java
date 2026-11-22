@@ -46,6 +46,15 @@ public class TupleForwarder {
         appender.flush(writer);
     }
 
+    /** Hands on the rows added so far, if any; returns whether it did. */
+    public boolean flushIfNotEmpty() throws HyracksDataException {
+        if (appender.getTupleCount() == 0) {
+            return false;
+        }
+        appender.flush(writer);
+        return true;
+    }
+
     public void complete() throws HyracksDataException {
         appender.write(writer, false);
     }

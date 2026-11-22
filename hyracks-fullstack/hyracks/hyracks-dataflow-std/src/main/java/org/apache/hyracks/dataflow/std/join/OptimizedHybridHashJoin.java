@@ -587,6 +587,11 @@ public class OptimizedHybridHashJoin {
         return spilledStatus.nextSetBit(0) < 0;
     }
 
+    /** Hands the results of the in-memory partitions buffered so far to the writer and flushes it. */
+    public void flushProbeOutput(IFrameWriter writer) throws HyracksDataException {
+        inMemJoiner.flush(writer);
+    }
+
     public void completeProbe(IFrameWriter writer) throws HyracksDataException {
         //We do NOT join the spilled partitions here, that decision is made at the descriptor level
         //(which join technique to use)

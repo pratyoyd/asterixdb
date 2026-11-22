@@ -226,6 +226,7 @@ public class CCApplication extends BaseCCApplication {
         MetadataManager.initialize(proxy, metadataProperties, appCtx);
         ccServiceCtx.addJobLifecycleListener(appCtx.getActiveNotificationHandler());
         ccServiceCtx.addJobLifecycleListener(appCtx.getRequestTracker());
+        ccServiceCtx.addJobLifecycleListener(new org.apache.asterix.runtime.message.PlaqueJobCleanupListener());
 
         // create event loop groups
         webManager = new WebManager();

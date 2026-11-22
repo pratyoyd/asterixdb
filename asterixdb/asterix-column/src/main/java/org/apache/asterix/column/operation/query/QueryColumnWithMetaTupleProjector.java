@@ -56,10 +56,13 @@ public class QueryColumnWithMetaTupleProjector extends QueryColumnTupleProjector
     @Override
     public IColumnProjectionInfo createProjectionInfo(IValueReference serializedMetadata) throws HyracksDataException {
         try {
-            return QueryColumnWithMetaMetadata.create(datasetType, metaType, numberOfPrimaryKeys, serializedMetadata,
-                    new ColumnValueReaderFactory(), ValueGetterFactory.INSTANCE, requestedType, functionCallInfoMap,
-                    requestedMetaType, normalizedFilterEvaluatorFactory, columnFilterEvaluatorFactory, warningCollector,
-                    context, projectorType);
+            QueryColumnWithMetaMetadata metadata =
+                    QueryColumnWithMetaMetadata.create(datasetType, metaType, numberOfPrimaryKeys, serializedMetadata,
+                            new ColumnValueReaderFactory(), ValueGetterFactory.INSTANCE, requestedType,
+                            functionCallInfoMap, requestedMetaType, normalizedFilterEvaluatorFactory,
+                            columnFilterEvaluatorFactory, warningCollector, context, projectorType);
+            metadata.setEarlyFlush(earlyFlush);
+            return metadata;
         } catch (IOException e) {
             throw HyracksDataException.create(e);
         }

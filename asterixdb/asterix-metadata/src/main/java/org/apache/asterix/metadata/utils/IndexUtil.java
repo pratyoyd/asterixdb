@@ -24,6 +24,7 @@ import static org.apache.asterix.external.util.iceberg.IcebergUtils.isIcebergTab
 import static org.apache.asterix.om.utils.ProjectionFiltrationTypeUtil.ALL_FIELDS_TYPE;
 import static org.apache.hyracks.storage.am.common.dataflow.IndexDropOperatorDescriptor.DropOption;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
@@ -32,6 +33,7 @@ import java.util.Set;
 
 import org.apache.asterix.column.filter.NoOpColumnFilterEvaluatorFactory;
 import org.apache.asterix.column.filter.iterable.IColumnIterableFilterEvaluatorFactory;
+import org.apache.asterix.column.filter.iterable.evaluator.ColumnIterableFilterEvaluatorFactory;
 import org.apache.asterix.column.filter.range.IColumnRangeFilterEvaluatorFactory;
 import org.apache.asterix.column.operation.lsm.secondary.create.PrimaryScanColumnTupleProjectorFactory;
 import org.apache.asterix.column.operation.lsm.secondary.upsert.UpsertPreviousColumnTupleProjectorFactory;
@@ -78,6 +80,7 @@ import org.apache.hyracks.algebricks.core.algebra.expressions.IVariableTypeEnvir
 import org.apache.hyracks.algebricks.core.algebra.functions.FunctionIdentifier;
 import org.apache.hyracks.algebricks.core.algebra.metadata.IProjectionFiltrationInfo;
 import org.apache.hyracks.algebricks.core.jobgen.impl.JobGenContext;
+import org.apache.hyracks.algebricks.runtime.base.IScalarEvaluatorFactory;
 import org.apache.hyracks.api.dataflow.value.ITypeTraits;
 import org.apache.hyracks.api.exceptions.SourceLocation;
 import org.apache.hyracks.api.job.HyracksJobProperty;
@@ -367,6 +370,54 @@ public class IndexUtil {
 
         ColumnFilterBuilder columnFilterBuilder = new ColumnFilterBuilder(columnInfo, context, typeEnv);
         IColumnIterableFilterEvaluatorFactory columnFilterEvaluatorFactory = columnFilterBuilder.build();
+
+        // PLAQUE row tests inside the reader, combined with the query's own pushed-down WHERE: a row is kept only if
+        // it passes the WHERE and every test. MAX/MIN: a row that cannot beat the best value so far is dropped.
+        // DISTINCT: a row with a seen value is dropped (level 4 and up); leaves whose values are all seen are skipped
+        // (level 2 and up, BIGINT). The leaf skip needs a row filter on the scan: without one the rows of a leaf that
+        // was not read come out as empty records.
+        List<org.apache.asterix.column.filter.iterable.evaluator.IPlaqueRowTest> plaqueRowTests = new ArrayList<>();
+        if (columnInfo.getPlaqueRowTestPath() != null) {
+            plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueMinMaxRowTest(
+                    columnInfo.getPlaqueRowTestHandle(), columnInfo.isPlaqueRowTestIsMax(),
+                    columnInfo.getPlaqueRowTestPath(), false));
+        } else if (columnInfo.getPlaqueHandle() != null && !columnInfo.isPlaqueGroupBy()
+                && columnInfo.getPlaqueCrossExprBuildHandle() == null) {
+            // page skip without a row test: a row filter that keeps every row, so skipped leaves give no empty records
+            plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueMinMaxRowTest(
+                    columnInfo.getPlaqueHandle(), columnInfo.isPlaqueIsMax(), columnInfo.getPlaqueColumnPath(), true));
+        }
+        // a test that drops rows in the scan: the scan then hands on what it kept before each leaf (scan flush)
+        boolean dropsRows = columnInfo.getPlaqueRowTestPath() != null;
+        boolean distinctLeafSkip = false;
+        if (columnInfo.getPlaqueDistinctColumnHandle() != null) {
+            int level = columnInfo.getPlaqueDistinctColumnLevel();
+            distinctLeafSkip = level >= 2 && columnInfo.isPlaqueDistinctColumnBigint();
+            if (level >= 4 || distinctLeafSkip) {
+                plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueDistinctRowTest(
+                        columnInfo.getPlaqueDistinctColumnHandle(), columnInfo.getPlaqueDistinctColumnSet(),
+                        columnInfo.getPlaqueDistinctColumnPath(), level >= 4));
+                dropsRows |= level >= 4;
+            }
+        }
+        if (!plaqueRowTests.isEmpty()) {
+            IScalarEvaluatorFactory where = columnFilterEvaluatorFactory instanceof ColumnIterableFilterEvaluatorFactory
+                    ? ((ColumnIterableFilterEvaluatorFactory) columnFilterEvaluatorFactory).getEvaluatorFactory()
+                    : null;
+            columnFilterEvaluatorFactory =
+                    new org.apache.asterix.column.filter.iterable.evaluator.PlaqueRowFilterEvaluatorFactory(where,
+                            plaqueRowTests, dropsRows && columnInfo.isPlaqueScanFlush());
+        }
+        if (distinctLeafSkip) {
+            String handle = columnInfo.getPlaqueDistinctColumnHandle();
+            String set = columnInfo.getPlaqueDistinctColumnSet();
+            ARecordType path = columnInfo.getPlaqueDistinctColumnPath();
+            rangeFilterEvaluatorFactory =
+                    new org.apache.asterix.column.filter.range.evaluator.ANDColumnFilterEvaluatorFactory(
+                            rangeFilterEvaluatorFactory,
+                            new org.apache.asterix.column.filter.range.evaluator.PlaqueDistinctColumnFilterEvaluatorFactory(
+                                    handle, set, path));
+        }
 
         return new QueryColumnTupleProjectorFactory(datasetType, metaItemType, numberOfPrimaryKeys, recordRequestedType,
                 callInfo, metaRequestedType, rangeFilterEvaluatorFactory, columnFilterEvaluatorFactory);

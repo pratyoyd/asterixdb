@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 
 import org.apache.asterix.common.exceptions.CompilationException;
 import org.apache.asterix.common.exceptions.ErrorCode;
@@ -60,6 +61,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.parquet.ParquetValueReader;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -101,8 +103,14 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     private final IWarningCollector warningCollector;
     // PLAQUE runtime data skipping; null when the query has none for this scan
     private PlaqueIcebergScanFilter plaqueScanFilter;
+    private PlaqueIcebergDistinctScanFilter plaqueDistinctFilter;
+    private PlaqueIcebergRowTest plaqueRowTest;
     private int plaqueFilesSkipped;
     private int plaqueFilesFiltered;
+    // PLAQUE scan flush: hand on the kept rows before each file after the first is opened (compiler.plaque.scanflush)
+    private boolean plaqueScanFlush;
+    private Callable<Boolean> earlyFlush;
+    private long plaqueEarlySends;
 
     /**
      * @param schemaAtSnapshot the table schema at the pinned snapshot, and {@code fileIoDescriptor} the table's FileIO,
@@ -172,6 +180,39 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         this.plaqueScanFilter = plaqueScanFilter;
     }
 
+    void setPlaqueDistinctFilter(PlaqueIcebergDistinctScanFilter plaqueDistinctFilter) {
+        this.plaqueDistinctFilter = plaqueDistinctFilter;
+    }
+
+    /**
+     * The file skip and row-group filter of a task read the bound when it is opened: before every task after the
+     * first, hand on the rows this reader kept so far, when it drops rows (row test, DISTINCT level 4).
+     */
+    void earlyFlushBeforeTask(int taskIndex) throws Exception {
+        if (taskIndex > 0 && plaqueScanFlush && earlyFlush != null
+                && (plaqueRowTest != null || plaqueDistinctFilter != null && plaqueDistinctFilter.dropsRows())
+                && earlyFlush.call()) {
+            plaqueEarlySends++;
+        }
+    }
+
+    long getPlaqueEarlySends() {
+        return plaqueEarlySends;
+    }
+
+    void setPlaqueScanFlush(boolean scanFlush) {
+        this.plaqueScanFlush = scanFlush;
+    }
+
+    @Override
+    public void setEarlyFlush(Callable<Boolean> earlyFlush) {
+        this.earlyFlush = earlyFlush;
+    }
+
+    void setPlaqueRowTest(PlaqueIcebergRowTest plaqueRowTest) {
+        this.plaqueRowTest = plaqueRowTest;
+    }
+
     private void initializeTable() throws CompilationException {
         if (fileScanTasks.isEmpty()) {
             return;
@@ -234,6 +275,8 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
                 iterable = null;
             }
 
+            earlyFlushBeforeTask(nextTaskIndex);
+
             // Load next task
             setNextRecordsIterator();
 
@@ -263,9 +306,18 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
 
     @Override
     public void close() throws IOException {
-        if (plaqueScanFilter != null) {
-            LOGGER.info("plaque iceberg scan: {} tasks, {} skipped by file bound, {} read with a row-group filter",
-                    fileScanTasks.size(), plaqueFilesSkipped, plaqueFilesFiltered);
+        if (plaqueEarlySends > 0) {
+            LOGGER.info("plaque scan early sends: {} (iceberg, {} tasks)", plaqueEarlySends, fileScanTasks.size());
+        }
+        if (plaqueRowTest != null) {
+            plaqueRowTest.report(fileScanTasks.size());
+        }
+        if (plaqueScanFilter != null || plaqueDistinctFilter != null) {
+            LOGGER.info(
+                    "plaque iceberg scan: {} tasks, {} skipped by file bound, {} read with a row-group filter, "
+                            + "{} rows dropped by dictionary entry",
+                    fileScanTasks.size(), plaqueFilesSkipped, plaqueFilesFiltered,
+                    plaqueDistinctFilter == null ? 0 : plaqueDistinctFilter.rowsDropped());
         }
         Throwable throwable = CleanupUtils.closeSilently(iterable, null);
         throwable = CleanupUtils.closeSilently(tableFileIo, throwable);
@@ -305,14 +357,30 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         if (plaqueScanFilter != null) {
             Number threshold = plaqueScanFilter.threshold();
             Number bound = threshold == null ? null : plaqueScanFilter.bound(task);
+            boolean skip = bound != null && plaqueScanFilter.cannotBeat(bound, threshold);
+            LOGGER.info("plaque iceberg task {} of {}: advancing bound {}, file bound {}, {}", nextTaskIndex,
+                    fileScanTasks.size(), threshold, bound,
+                    skip ? "skipped" : bound != null ? "read with a row-group filter" : "read in full");
             if (bound != null) {
-                if (plaqueScanFilter.cannotBeat(bound, threshold)) {
+                if (skip) {
                     plaqueFilesSkipped++;
                     recordsIterator = null;
                     return;
                 }
                 plaqueFilesFiltered++;
                 plaqueFilter = plaqueScanFilter.rowGroupFilter(threshold);
+            }
+        }
+        if (plaqueDistinctFilter != null) {
+            if (plaqueDistinctFilter.allSeen(task)) {
+                plaqueFilesSkipped++;
+                recordsIterator = null;
+                return;
+            }
+            Expression notSeen = plaqueDistinctFilter.rowGroupFilter();
+            if (notSeen != null) {
+                plaqueFilesFiltered++;
+                plaqueFilter = plaqueFilter == null ? notSeen : Expressions.and(plaqueFilter, notSeen);
             }
         }
         // the manifest records the length, and not passing it costs a storage request per file to find it out
@@ -323,8 +391,8 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
             prunedRead = openPrunedReadIfEligible(readFileIo, inFile, task, schemaAtSnapshot, projectedSchema,
                     variantProjectionPlan, variantProjectionPushdownWithDeletes, deleteCache, plaqueFilter);
             if (prunedRead != null) {
-                iterable = prunedRead;
-                recordsIterator = prunedRead.iterator();
+                iterable = PlaqueIcebergRowTest.apply(plaqueRowTest, prunedRead);
+                recordsIterator = iterable.iterator();
                 return;
             }
         } catch (Exception e) {
@@ -335,8 +403,12 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
             warnProjectionNotPushed(e);
         }
 
-        iterable = openStandardRead(readFileIo, inFile, task, schemaAtSnapshot, projectedSchema, deleteCache,
-                plaqueFilter);
+        boolean hasDeletes = task.deletes() != null && !task.deletes().isEmpty();
+        iterable = plaqueDistinctFilter != null && !hasDeletes
+                ? openDistinctRead(inFile, task, projectedSchema, plaqueDistinctFilter, plaqueFilter)
+                : openStandardRead(readFileIo, inFile, task, schemaAtSnapshot, projectedSchema, deleteCache,
+                        plaqueFilter);
+        iterable = PlaqueIcebergRowTest.apply(plaqueRowTest, iterable);
         recordsIterator = iterable.iterator();
     }
 
@@ -385,6 +457,20 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
                 Parquet.read(inFile).project(requiredSchema).filter(filter).split(task.start(), task.length())
                         .createReaderFunc(fs -> GenericParquetReaders.buildReader(requiredSchema, fs)).build();
         return deleteFilter.filter(rows);
+    }
+
+    /**
+     * The standard read of a task without deletes, with the PLAQUE DISTINCT filter given the chance to drop rows
+     * inside the Parquet reader (level 4). Where it declines, this is exactly {@link #openStandardRead}.
+     */
+    static CloseableIterable<Record> openDistinctRead(InputFile inFile, FileScanTask task, Schema projectedSchema,
+            PlaqueIcebergDistinctScanFilter distinctFilter, Expression extraFilter) {
+        CloseableIterable<Record> rows = Parquet.read(inFile).project(projectedSchema)
+                .filter(rowGroupFilter(task, extraFilter)).split(task.start(), task.length()).createReaderFunc(fs -> {
+                    ParquetValueReader<Record> r = distinctFilter.dictionaryReader(projectedSchema, fs);
+                    return r != null ? r : GenericParquetReaders.buildReader(projectedSchema, fs);
+                }).build();
+        return CloseableIterable.filter(rows, r -> r != PlaqueDistinctDictionaryReader.DROPPED);
     }
 
     /**

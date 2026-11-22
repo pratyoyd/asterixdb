@@ -27,6 +27,7 @@ import org.apache.hyracks.algebricks.core.algebra.base.IHyracksJobBuilder;
 import org.apache.hyracks.algebricks.core.algebra.base.ILogicalOperator;
 import org.apache.hyracks.algebricks.core.algebra.base.IOptimizationContext;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalVariable;
+import org.apache.hyracks.algebricks.core.algebra.base.OperatorAnnotations;
 import org.apache.hyracks.algebricks.core.algebra.base.PhysicalOperatorTag;
 import org.apache.hyracks.algebricks.core.algebra.expressions.IExpressionRuntimeProvider;
 import org.apache.hyracks.algebricks.core.algebra.expressions.IVariableTypeEnvironment;
@@ -120,6 +121,9 @@ public class InMemoryHashJoinPOperator extends AbstractHashJoinPOperator {
                 break;
             default:
                 throw new NotImplementedException();
+        }
+        if (Boolean.TRUE.equals(op.getAnnotations().get(OperatorAnnotations.FLUSH_PROBE_OUTPUT))) {
+            ((InMemoryHashJoinOperatorDescriptor) opDesc).setFlushProbeOutput(true);
         }
 
         opDesc.setSourceLocation(op.getSourceLocation());

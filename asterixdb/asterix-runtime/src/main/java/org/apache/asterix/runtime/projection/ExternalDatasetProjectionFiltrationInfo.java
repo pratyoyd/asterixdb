@@ -51,6 +51,18 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
     private String plaqueScanHandle;
     private boolean plaqueScanIsMax;
     private String plaqueScanField;
+    // PLAQUE DISTINCT filter for external (Iceberg) scans: handle, column, seen-set kind and level (nullable)
+    private String plaqueDistinctHandle;
+    private String plaqueDistinctField;
+    private String plaqueDistinctSet;
+    private int plaqueDistinctLevel;
+    private int plaqueDistinctNotInMax;
+    // PLAQUE MAX/MIN row test inside the Iceberg reader: handle, direction, top-level field (nullable)
+    private String plaqueRowTestHandle;
+    private boolean plaqueRowTestIsMax;
+    private String plaqueRowTestField;
+    // the scan hands on what its row filter kept before each skip decision (compiler.plaque.scanflush)
+    private boolean plaqueScanFlush;
 
     public ExternalDatasetProjectionFiltrationInfo(ARecordType projectedType,
             Map<String, FunctionCallInformation> sourceInformationMap, Map<ILogicalExpression, ARecordType> filterPaths,
@@ -83,8 +95,66 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
         plaqueScanField = field;
     }
 
+    public void setPlaqueDistinctFilter(String handle, String field, String set, int level, int notInMax) {
+        plaqueDistinctHandle = handle;
+        plaqueDistinctField = field;
+        plaqueDistinctSet = set;
+        plaqueDistinctLevel = level;
+        plaqueDistinctNotInMax = notInMax;
+    }
+
+    public void setPlaqueScanRowTest(String handle, boolean isMax, String field) {
+        plaqueRowTestHandle = handle;
+        plaqueRowTestIsMax = isMax;
+        plaqueRowTestField = field;
+    }
+
+    public void setPlaqueScanFlush(boolean scanFlush) {
+        plaqueScanFlush = scanFlush;
+    }
+
+    public boolean isPlaqueScanFlush() {
+        return plaqueScanFlush;
+    }
+
+    public String getPlaqueRowTestHandle() {
+        return plaqueRowTestHandle;
+    }
+
+    public boolean isPlaqueRowTestIsMax() {
+        return plaqueRowTestIsMax;
+    }
+
+    public String getPlaqueRowTestField() {
+        return plaqueRowTestField;
+    }
+
+    public String getPlaqueDistinctHandle() {
+        return plaqueDistinctHandle;
+    }
+
+    public String getPlaqueDistinctField() {
+        return plaqueDistinctField;
+    }
+
+    public String getPlaqueDistinctSet() {
+        return plaqueDistinctSet;
+    }
+
+    public int getPlaqueDistinctLevel() {
+        return plaqueDistinctLevel;
+    }
+
+    public int getPlaqueDistinctNotInMax() {
+        return plaqueDistinctNotInMax;
+    }
+
     protected void copyPlaqueScanFilter(ExternalDatasetProjectionFiltrationInfo other) {
         setPlaqueScanFilter(other.plaqueScanHandle, other.plaqueScanIsMax, other.plaqueScanField);
+        setPlaqueDistinctFilter(other.plaqueDistinctHandle, other.plaqueDistinctField, other.plaqueDistinctSet,
+                other.plaqueDistinctLevel, other.plaqueDistinctNotInMax);
+        setPlaqueScanRowTest(other.plaqueRowTestHandle, other.plaqueRowTestIsMax, other.plaqueRowTestField);
+        plaqueScanFlush = other.plaqueScanFlush;
     }
 
     public String getPlaqueScanHandle() {
@@ -154,7 +224,16 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
                 && filterExpressionEquals(filterExpression, otherInfo.filterExpression)
                 && Objects.equals(plaqueScanHandle, otherInfo.plaqueScanHandle)
                 && plaqueScanIsMax == otherInfo.plaqueScanIsMax
-                && Objects.equals(plaqueScanField, otherInfo.plaqueScanField);
+                && Objects.equals(plaqueScanField, otherInfo.plaqueScanField)
+                && Objects.equals(plaqueDistinctHandle, otherInfo.plaqueDistinctHandle)
+                && Objects.equals(plaqueDistinctField, otherInfo.plaqueDistinctField)
+                && Objects.equals(plaqueDistinctSet, otherInfo.plaqueDistinctSet)
+                && plaqueDistinctLevel == otherInfo.plaqueDistinctLevel
+                && plaqueDistinctNotInMax == otherInfo.plaqueDistinctNotInMax
+                && Objects.equals(plaqueRowTestHandle, otherInfo.plaqueRowTestHandle)
+                && plaqueRowTestIsMax == otherInfo.plaqueRowTestIsMax
+                && Objects.equals(plaqueRowTestField, otherInfo.plaqueRowTestField)
+                && plaqueScanFlush == otherInfo.plaqueScanFlush;
     }
 
     @Override
@@ -183,6 +262,14 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
             writer.append(" plaque-scan-filter: ");
             writer.append(plaqueScanFilterString());
         }
+        if (plaqueDistinctHandle != null) {
+            writer.append(" plaque-distinct-filter: ");
+            writer.append(plaqueDistinctFilterString());
+        }
+        if (plaqueRowTestHandle != null) {
+            writer.append(" plaque-row-test: ");
+            writer.append(plaqueRowTestString());
+        }
     }
 
     @Override
@@ -207,6 +294,21 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
         if (plaqueScanHandle != null) {
             generator.writeStringField("plaque-scan-filter", plaqueScanFilterString());
         }
+        if (plaqueDistinctHandle != null) {
+            generator.writeStringField("plaque-distinct-filter", plaqueDistinctFilterString());
+        }
+        if (plaqueRowTestHandle != null) {
+            generator.writeStringField("plaque-row-test", plaqueRowTestString());
+        }
+    }
+
+    private String plaqueDistinctFilterString() {
+        return "DISTINCT(" + plaqueDistinctField + "), " + plaqueDistinctSet + ", level " + plaqueDistinctLevel
+                + ", not-in max " + plaqueDistinctNotInMax + ", " + plaqueDistinctHandle;
+    }
+
+    private String plaqueRowTestString() {
+        return (plaqueRowTestIsMax ? "MAX(" : "MIN(") + plaqueRowTestField + "), " + plaqueRowTestHandle;
     }
 
     private String plaqueScanFilterString() {

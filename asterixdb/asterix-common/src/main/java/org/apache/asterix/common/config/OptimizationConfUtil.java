@@ -31,6 +31,7 @@ import org.apache.hyracks.algebricks.core.algebra.operators.physical.AbstractGro
 import org.apache.hyracks.algebricks.core.algebra.operators.physical.AbstractJoinPOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.physical.AbstractStableSortPOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.physical.WindowPOperator;
+import org.apache.hyracks.algebricks.core.config.AlgebricksConfig;
 import org.apache.hyracks.algebricks.core.rewriter.base.PhysicalOptimizationConfig;
 import org.apache.hyracks.api.config.IOption;
 import org.apache.hyracks.api.config.IOptionType;
@@ -135,8 +136,21 @@ public class OptimizationConfUtil {
                 getInt(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_PROPAGATION_INTERVAL_KEY, 5000);
         boolean plaquePushThroughJoin = getBoolean(querySpecificConfig,
                 CompilerProperties.COMPILER_PLAQUE_PUSH_THROUGH_JOIN_KEY, true, sourceLoc);
+        boolean plaqueRowFilter = getBoolean(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_ROW_FILTER_KEY,
+                AlgebricksConfig.PLAQUE_ROW_FILTER_DEFAULT, sourceLoc);
+        boolean plaqueScanFlush = getBoolean(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_SCAN_FLUSH_KEY,
+                AlgebricksConfig.PLAQUE_SCAN_FLUSH_DEFAULT, sourceLoc);
         int plaqueEagerBatchSize =
                 getInt(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_EAGER_BATCH_SIZE_KEY, 32);
+        String plaqueDistinctSet = getString(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_DISTINCT_SET_KEY,
+                AlgebricksConfig.PLAQUE_DISTINCT_SET_DEFAULT);
+        int plaqueDistinctLevel = getInt(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_DISTINCT_LEVEL_KEY,
+                AlgebricksConfig.PLAQUE_DISTINCT_LEVEL_DEFAULT);
+        String plaqueDistinctFlush = getString(querySpecificConfig,
+                CompilerProperties.COMPILER_PLAQUE_DISTINCT_FLUSH_KEY, AlgebricksConfig.PLAQUE_DISTINCT_FLUSH_DEFAULT);
+        int plaqueDistinctNotInMax =
+                getInt(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_DISTINCT_NOTINMAX_KEY,
+                        AlgebricksConfig.PLAQUE_DISTINCT_NOTINMAX_DEFAULT);
 
         PhysicalOptimizationConfig physOptConf = new PhysicalOptimizationConfig();
         physOptConf.setFrameSize(frameSize);
@@ -181,7 +195,13 @@ public class OptimizationConfUtil {
         physOptConf.setPlaquePropagation(plaquePropagation);
         physOptConf.setPlaquePropagationInterval(plaquePropagationInterval);
         physOptConf.setPlaquePushThroughJoin(plaquePushThroughJoin);
+        physOptConf.setPlaqueRowFilter(plaqueRowFilter);
+        physOptConf.setPlaqueScanFlush(plaqueScanFlush);
         physOptConf.setPlaqueEagerBatchSize(plaqueEagerBatchSize);
+        physOptConf.setPlaqueDistinctSet(plaqueDistinctSet);
+        physOptConf.setPlaqueDistinctLevel(plaqueDistinctLevel);
+        physOptConf.setPlaqueDistinctNotInMax(plaqueDistinctNotInMax);
+        physOptConf.setPlaqueDistinctFlush(plaqueDistinctFlush);
 
         // We should have already validated the parameter names at this point...
         Set<String> filteredParameterNames = new HashSet<>(parameterNames);

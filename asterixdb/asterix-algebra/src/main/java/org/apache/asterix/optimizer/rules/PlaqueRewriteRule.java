@@ -1,10 +1,12 @@
 package org.apache.asterix.optimizer.rules;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.apache.asterix.algebra.operators.physical.PlaqueAggregatePOperator;
+import org.apache.asterix.algebra.operators.physical.PlaqueDistinctPOperator;
 import org.apache.asterix.algebra.operators.physical.PlaqueFilterPOperator;
 import org.apache.asterix.algebra.operators.physical.PlaqueGroupByAggregatePOperator;
 import org.apache.asterix.algebra.operators.physical.PlaqueGroupFilterPOperator;
@@ -21,9 +23,11 @@ import org.apache.hyracks.algebricks.core.algebra.base.IOptimizationContext;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalExpressionTag;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalOperatorTag;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalVariable;
+import org.apache.hyracks.algebricks.core.algebra.base.OperatorAnnotations;
 import org.apache.hyracks.algebricks.core.algebra.expressions.AbstractFunctionCallExpression;
 import org.apache.hyracks.algebricks.core.algebra.expressions.AggregateFunctionCallExpression;
 import org.apache.hyracks.algebricks.core.algebra.expressions.ConstantExpression;
+import org.apache.hyracks.algebricks.core.algebra.expressions.ScalarFunctionCallExpression;
 import org.apache.hyracks.algebricks.core.algebra.expressions.VariableReferenceExpression;
 import org.apache.hyracks.algebricks.core.algebra.functions.AlgebricksBuiltinFunctions;
 import org.apache.hyracks.algebricks.core.algebra.functions.FunctionIdentifier;
@@ -32,6 +36,7 @@ import org.apache.hyracks.algebricks.core.algebra.operators.logical.AbstractBina
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.AbstractLogicalOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.AggregateOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.AssignOperator;
+import org.apache.hyracks.algebricks.core.algebra.operators.logical.DistinctOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.GroupByOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.OrderOperator;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.SelectOperator;
@@ -46,6 +51,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
     private static final String PLAQUE_AGGREGATE = "plaque-aggregate";
     private static final String PLAQUE_HANDLE = "plaque-handle";
     private static final String PLAQUE_CROSS_EXPR = "plaque-cross-expr";
+    private static final String PLAQUE_DISTINCT = "plaque-distinct";
 
     @Override
     public boolean rewritePre(Mutable<ILogicalOperator> opRef, IOptimizationContext context) {
@@ -81,6 +87,11 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         // Path 4: GROUP BY with MIN/MAX aggregate
         if (op.getOperatorTag() == LogicalOperatorTag.GROUP) {
             return handleGroupBy(opRef, context, physConf);
+        }
+
+        // Path 5: DISTINCT (saturation filter)
+        if (op.getOperatorTag() == LogicalOperatorTag.DISTINCT) {
+            return handleDistinct((DistinctOperator) op, context, physConf);
         }
 
         if (op.getOperatorTag() != LogicalOperatorTag.AGGREGATE) {
@@ -209,6 +220,8 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                 }
                 // Save the join's probe input for the shallow (above-exchange) filter
                 joinProbeRef = joinOp.getInputs().get(0);
+                // rows the filter keeps must reach the aggregate without waiting in the join's result frame
+                joinOp.getAnnotations().put(OperatorAnnotations.FLUSH_PROBE_OUTPUT, true);
                 currentRef = joinProbeRef;
                 continue;
             } else if (tag == LogicalOperatorTag.DATASOURCESCAN || tag == LogicalOperatorTag.SELECT) {
@@ -890,5 +903,162 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         filter.getAnnotations().put(PLAQUE_HANDLE, handle);
         filter.setPhysicalOperator(new PlaqueGroupFilterPOperator(filteredVar, groupKeyVar, isMax, handle));
         return filter;
+    }
+
+    // ==================== DISTINCT Path ====================
+
+    /**
+     * Single-column DISTINCT. Inserts an observer below the DISTINCT that records each value and drops duplicates
+     * before the sort, and (level >= 1) a filter above the scan that drops rows whose value is already recorded,
+     * when there are joins in between.
+     */
+    private boolean handleDistinct(DistinctOperator distinctOp, IOptimizationContext context,
+            PhysicalOptimizationConfig physConf) throws AlgebricksException {
+        if (Boolean.TRUE.equals(distinctOp.getAnnotations().get(PLAQUE_DISTINCT))
+                || distinctOp.getExpressions().size() != 1) {
+            return false;
+        }
+        ILogicalExpression distinctExpr = distinctOp.getExpressions().get(0).getValue();
+        if (distinctExpr.getExpressionTag() != LogicalExpressionTag.VARIABLE) {
+            return false;
+        }
+        LogicalVariable keyVar = ((VariableReferenceExpression) distinctExpr).getVariableReference();
+
+        // Observer position: as low as ASSIGN and PROJECT allow. SELECT DISTINCT x is a DISTINCT over the record
+        // {"x": $v}; observing $v instead is equivalent and is the value the scan filter can test.
+        Mutable<ILogicalOperator> observerRef = distinctOp.getInputs().get(0);
+        while (true) {
+            ILogicalOperator op = observerRef.getValue();
+            if (op.getOperatorTag() == LogicalOperatorTag.ASSIGN) {
+                AssignOperator assignOp = (AssignOperator) op;
+                int idx = assignOp.getVariables().indexOf(keyVar);
+                if (idx >= 0) {
+                    LogicalVariable fieldVar = singleFieldRecordVariable(assignOp.getExpressions().get(idx).getValue());
+                    if (fieldVar == null) {
+                        break;
+                    }
+                    keyVar = fieldVar;
+                }
+            } else if (op.getOperatorTag() != LogicalOperatorTag.PROJECT) {
+                break;
+            }
+            observerRef = op.getInputs().get(0);
+        }
+        if (!variableProducedBelow(observerRef.getValue(), keyVar)) {
+            return false;
+        }
+
+        String handle = "plaque-distinct-" + context.newVar();
+        String kind = physConf.getPlaqueDistinctSet();
+        // early sends: f = filter, j = joins, o = observer passes them on
+        String flush = physConf.getPlaqueDistinctFlush();
+        distinctOp.getAnnotations().put(PLAQUE_DISTINCT, true);
+        SelectOperator observer = createPlaqueDistinctSelect(distinctOp, observerRef, keyVar, handle, kind, true,
+                flush.contains("o"), physConf);
+        context.computeAndSetTypeEnvironmentForOperator(observer);
+
+        int level = physConf.getPlaqueDistinctLevel();
+        List<ILogicalOperator> joins = new ArrayList<>();
+        Mutable<ILogicalOperator> assignRef = findDistinctKeyAssign(observer.getInputs().get(0), keyVar, joins);
+        if (assignRef != null) {
+            // for PlaquePageFilterRule: the scan below supplies the column's range to the seen-set at every level
+            // and may skip files and row groups (levels 2 and 3)
+            observer.getAnnotations().put("plaque-distinct-var", keyVar);
+            observer.getAnnotations().put("plaque-distinct-set", kind);
+            observer.getAnnotations().put("plaque-distinct-level", level);
+            observer.getAnnotations().put("plaque-distinct-notinmax", physConf.getPlaqueDistinctNotInMax());
+            // directly under the observer a tuple filter would only repeat it
+            if (level >= 1 && assignRef != observer.getInputs().get(0)) {
+                SelectOperator filter = createPlaqueDistinctSelect(distinctOp, assignRef, keyVar, handle, kind, false,
+                        flush.contains("f"), physConf);
+                context.computeAndSetTypeEnvironmentForOperator(filter);
+                // rows the filter keeps must reach the observer without waiting in the joins' result frames
+                for (ILogicalOperator join : joins) {
+                    join.getAnnotations().put(OperatorAnnotations.FLUSH_PROBE_OUTPUT, flush.contains("j"));
+                }
+            }
+        }
+        context.computeAndSetTypeEnvironmentForOperator(distinctOp);
+        return true;
+    }
+
+    /** $v if expr is a record constructor with the single field {"name": $v}, else null. */
+    private static LogicalVariable singleFieldRecordVariable(ILogicalExpression expr) {
+        if (expr.getExpressionTag() != LogicalExpressionTag.FUNCTION_CALL) {
+            return null;
+        }
+        AbstractFunctionCallExpression f = (AbstractFunctionCallExpression) expr;
+        FunctionIdentifier fid = f.getFunctionIdentifier();
+        if (!fid.equals(BuiltinFunctions.OPEN_RECORD_CONSTRUCTOR)
+                && !fid.equals(BuiltinFunctions.CLOSED_RECORD_CONSTRUCTOR) || f.getArguments().size() != 2) {
+            return null;
+        }
+        ILogicalExpression value = f.getArguments().get(1).getValue();
+        return value.getExpressionTag() == LogicalExpressionTag.VARIABLE
+                ? ((VariableReferenceExpression) value).getVariableReference() : null;
+    }
+
+    /**
+     * The ASSIGN that defines keyVar, reached from startRef through row-wise operators and inner joins; null if any
+     * other operator is on the way. Dropping a row there removes only join results that carry its value of keyVar.
+     * Which join input is the probe is decided by later rules: on a build input the filter and the scan skipping are
+     * correct but idle, because nothing is observed until that scan is over. The joins on the way are added to joins.
+     */
+    private Mutable<ILogicalOperator> findDistinctKeyAssign(Mutable<ILogicalOperator> startRef, LogicalVariable keyVar,
+            List<ILogicalOperator> joins) throws AlgebricksException {
+        Mutable<ILogicalOperator> ref = startRef;
+        while (true) {
+            ILogicalOperator op = ref.getValue();
+            Mutable<ILogicalOperator> next = op.getInputs().isEmpty() ? null : op.getInputs().get(0);
+            switch (op.getOperatorTag()) {
+                case ASSIGN:
+                    if (((AssignOperator) op).getVariables().contains(keyVar)) {
+                        return ref;
+                    }
+                    break;
+                case PROJECT:
+                case EXCHANGE:
+                case SELECT:
+                    break;
+                case INNERJOIN:
+                    joins.add(op);
+                    if (!variableProducedBelow(next.getValue(), keyVar)) {
+                        next = op.getInputs().get(1);
+                    }
+                    break;
+                default:
+                    return null;
+            }
+            ref = next;
+        }
+    }
+
+    /** Inserts the observer or the filter above the operator at insertionRef. */
+    private SelectOperator createPlaqueDistinctSelect(DistinctOperator distinctOp,
+            Mutable<ILogicalOperator> insertionRef, LogicalVariable keyVar, String handle, String kind,
+            boolean observer, boolean flush, PhysicalOptimizationConfig physConf) {
+        ILogicalOperator below = insertionRef.getValue();
+        // The runtime does not evaluate the condition. It only has to mention keyVar, so that the optimizer sees the
+        // variable as used here and keeps it as a column of its own, and it has to be true for every value in case a
+        // rule acts on it: is-missing() and is-unknown() return a boolean, so the outer test of that boolean is false.
+        // Observer and filter nest the two in opposite order so that they share no subexpression; otherwise
+        // common-subexpression extraction computes it as a column and carries it through the join.
+        FunctionIdentifier inner = observer ? BuiltinFunctions.IS_UNKNOWN : BuiltinFunctions.IS_MISSING;
+        FunctionIdentifier outer = observer ? BuiltinFunctions.IS_MISSING : BuiltinFunctions.IS_UNKNOWN;
+        ILogicalExpression innerCall = new ScalarFunctionCallExpression(BuiltinFunctions.getBuiltinFunctionInfo(inner),
+                new MutableObject<>(new VariableReferenceExpression(keyVar)));
+        ILogicalExpression outerCall = new ScalarFunctionCallExpression(BuiltinFunctions.getBuiltinFunctionInfo(outer),
+                new MutableObject<>(innerCall));
+        SelectOperator select = new SelectOperator(new MutableObject<>(new ScalarFunctionCallExpression(
+                BuiltinFunctions.getBuiltinFunctionInfo(BuiltinFunctions.NOT), new MutableObject<>(outerCall))));
+        select.setSourceLocation(distinctOp.getSourceLocation());
+        select.setExecutionMode(((AbstractLogicalOperator) below).getExecutionMode());
+        select.getAnnotations().put(PLAQUE_DISTINCT, true);
+        select.getAnnotations().put(PLAQUE_HANDLE, handle);
+        select.setPhysicalOperator(new PlaqueDistinctPOperator(keyVar, handle, kind, observer, flush,
+                physConf.getPlaquePropagation(), physConf.getPlaquePropagationInterval()));
+        select.getInputs().add(new MutableObject<>(below));
+        insertionRef.setValue(select);
+        return select;
     }
 }

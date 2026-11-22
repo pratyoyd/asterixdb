@@ -44,7 +44,8 @@ public class PushSelectDownRule implements IAlgebraicRewriteRule {
         }
         SelectOperator selectOp = (SelectOperator) op;
         if (Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-filter"))
-                || Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-group-filter"))) {
+                || Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-group-filter"))
+                || Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-distinct"))) {
             return false;
         }
 

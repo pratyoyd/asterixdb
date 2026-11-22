@@ -66,6 +66,7 @@ public class InMemoryHashJoinOperatorDescriptor extends AbstractOperatorDescript
     private final int tableSize;
     // The maximum number of in-memory frames that this hash join can use.
     private final int memSizeInFrames;
+    private boolean flushProbeOutput;
 
     public InMemoryHashJoinOperatorDescriptor(IOperatorDescriptorRegistry spec, int[] keys0, int[] keys1,
             IBinaryHashFunctionFactory[] hashFunctionFactories0, IBinaryHashFunctionFactory[] hashFunctionFactories1,
@@ -90,6 +91,14 @@ public class InMemoryHashJoinOperatorDescriptor extends AbstractOperatorDescript
         this.nonMatchWriterFactories = missingWriterFactories1;
         this.tableSize = tableSize;
         this.memSizeInFrames = memSizeInFrames;
+    }
+
+    /**
+     * When set, the probe hands its result frame on after every probe input frame instead of waiting for it to fill.
+     * Used by PLAQUE DISTINCT, whose observer above the join must see a value before the scan below tests for it.
+     */
+    public void setFlushProbeOutput(boolean flushProbeOutput) {
+        this.flushProbeOutput = flushProbeOutput;
     }
 
     @Override
@@ -236,6 +245,9 @@ public class InMemoryHashJoinOperatorDescriptor extends AbstractOperatorDescript
                 @Override
                 public void nextFrame(ByteBuffer buffer) throws HyracksDataException {
                     state.joiner.join(buffer, writer);
+                    if (flushProbeOutput) {
+                        state.joiner.flush(writer);
+                    }
                 }
 
                 @Override

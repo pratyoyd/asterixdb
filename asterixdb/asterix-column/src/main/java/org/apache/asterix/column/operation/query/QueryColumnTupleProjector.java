@@ -25,6 +25,7 @@ import java.util.Map;
 import org.apache.asterix.column.assembler.value.MissingValueGetter;
 import org.apache.asterix.column.assembler.value.ValueGetterFactory;
 import org.apache.asterix.column.filter.iterable.IColumnIterableFilterEvaluatorFactory;
+import org.apache.asterix.column.filter.iterable.evaluator.PlaqueRowFilterEvaluatorFactory;
 import org.apache.asterix.column.filter.range.IColumnRangeFilterEvaluatorFactory;
 import org.apache.asterix.column.tuple.AssembledTupleReference;
 import org.apache.asterix.column.tuple.QueryColumnTupleReference;
@@ -34,6 +35,7 @@ import org.apache.asterix.runtime.projection.FunctionCallInformation;
 import org.apache.hyracks.api.context.IHyracksTaskContext;
 import org.apache.hyracks.api.exceptions.HyracksDataException;
 import org.apache.hyracks.api.exceptions.IWarningCollector;
+import org.apache.hyracks.api.util.HyracksThrowingAction;
 import org.apache.hyracks.data.std.api.IValueReference;
 import org.apache.hyracks.dataflow.common.comm.io.ArrayTupleBuilder;
 import org.apache.hyracks.dataflow.common.data.accessors.ITupleReference;
@@ -52,6 +54,7 @@ public class QueryColumnTupleProjector implements IColumnTupleProjector {
     protected final IColumnRangeFilterEvaluatorFactory normalizedFilterEvaluatorFactory;
     protected final IColumnIterableFilterEvaluatorFactory columnFilterEvaluatorFactory;
     private final AssembledTupleReference assembledTupleReference;
+    protected HyracksThrowingAction earlyFlush;
 
     public QueryColumnTupleProjector(ARecordType datasetType, int numberOfPrimaryKeys, ARecordType requestedType,
             Map<String, FunctionCallInformation> functionCallInfoMap,
@@ -70,13 +73,24 @@ public class QueryColumnTupleProjector implements IColumnTupleProjector {
         assembledTupleReference = new AssembledTupleReference(getNumberOfTupleFields());
     }
 
+    /** Kept only when the row filter drops rows and asks for it (PLAQUE scan flush); ignored otherwise. */
+    @Override
+    public void setEarlyFlush(HyracksThrowingAction earlyFlush) {
+        if (columnFilterEvaluatorFactory instanceof PlaqueRowFilterEvaluatorFactory
+                && ((PlaqueRowFilterEvaluatorFactory) columnFilterEvaluatorFactory).isEarlyFlush()) {
+            this.earlyFlush = earlyFlush;
+        }
+    }
+
     @Override
     public IColumnProjectionInfo createProjectionInfo(IValueReference serializedMetadata) throws HyracksDataException {
         try {
-            return QueryColumnMetadata.create(datasetType, numberOfPrimaryKeys, serializedMetadata,
-                    new ColumnValueReaderFactory(), ValueGetterFactory.INSTANCE, requestedType, functionCallInfoMap,
-                    normalizedFilterEvaluatorFactory, columnFilterEvaluatorFactory, warningCollector, context,
-                    projectorType);
+            QueryColumnMetadata metadata = QueryColumnMetadata.create(datasetType, numberOfPrimaryKeys,
+                    serializedMetadata, new ColumnValueReaderFactory(), ValueGetterFactory.INSTANCE, requestedType,
+                    functionCallInfoMap, normalizedFilterEvaluatorFactory, columnFilterEvaluatorFactory,
+                    warningCollector, context, projectorType);
+            metadata.setEarlyFlush(earlyFlush);
+            return metadata;
         } catch (IOException e) {
             throw HyracksDataException.create(e);
         }

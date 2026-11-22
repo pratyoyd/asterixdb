@@ -79,7 +79,13 @@ public class PhysicalOptimizationConfig {
     private static final String PLAQUE_PROPAGATION = "PLAQUE_PROPAGATION";
     private static final String PLAQUE_PROPAGATION_INTERVAL = "PLAQUE_PROPAGATION_INTERVAL";
     private static final String PLAQUE_PUSH_THROUGH_JOIN = "PLAQUE_PUSH_THROUGH_JOIN";
+    private static final String PLAQUE_ROW_FILTER = "PLAQUE_ROW_FILTER";
+    private static final String PLAQUE_SCAN_FLUSH = "PLAQUE_SCAN_FLUSH";
     private static final String PLAQUE_EAGER_BATCH_SIZE = "PLAQUE_EAGER_BATCH_SIZE";
+    private static final String PLAQUE_DISTINCT_SET = "PLAQUE_DISTINCT_SET";
+    private static final String PLAQUE_DISTINCT_LEVEL = "PLAQUE_DISTINCT_LEVEL";
+    private static final String PLAQUE_DISTINCT_NOTINMAX = "PLAQUE_DISTINCT_NOTINMAX";
+    private static final String PLAQUE_DISTINCT_FLUSH = "PLAQUE_DISTINCT_FLUSH";
 
     private final Properties properties = new Properties();
 
@@ -566,11 +572,59 @@ public class PhysicalOptimizationConfig {
         setBoolean(PLAQUE_PUSH_THROUGH_JOIN, v);
     }
 
+    public boolean getPlaqueRowFilter() {
+        return getBoolean(PLAQUE_ROW_FILTER, AlgebricksConfig.PLAQUE_ROW_FILTER_DEFAULT);
+    }
+
+    public void setPlaqueRowFilter(boolean v) {
+        setBoolean(PLAQUE_ROW_FILTER, v);
+    }
+
+    public boolean getPlaqueScanFlush() {
+        return getBoolean(PLAQUE_SCAN_FLUSH, AlgebricksConfig.PLAQUE_SCAN_FLUSH_DEFAULT);
+    }
+
+    public void setPlaqueScanFlush(boolean v) {
+        setBoolean(PLAQUE_SCAN_FLUSH, v);
+    }
+
     public int getPlaqueEagerBatchSize() {
         return getInt(PLAQUE_EAGER_BATCH_SIZE, AlgebricksConfig.PLAQUE_EAGER_BATCH_SIZE_DEFAULT);
     }
 
     public void setPlaqueEagerBatchSize(int v) {
         setInt(PLAQUE_EAGER_BATCH_SIZE, v);
+    }
+
+    public String getPlaqueDistinctSet() {
+        return getString(PLAQUE_DISTINCT_SET, AlgebricksConfig.PLAQUE_DISTINCT_SET_DEFAULT);
+    }
+
+    public void setPlaqueDistinctSet(String v) {
+        setString(PLAQUE_DISTINCT_SET, v);
+    }
+
+    public int getPlaqueDistinctLevel() {
+        return getInt(PLAQUE_DISTINCT_LEVEL, AlgebricksConfig.PLAQUE_DISTINCT_LEVEL_DEFAULT);
+    }
+
+    public void setPlaqueDistinctLevel(int v) {
+        setInt(PLAQUE_DISTINCT_LEVEL, v);
+    }
+
+    public int getPlaqueDistinctNotInMax() {
+        return getInt(PLAQUE_DISTINCT_NOTINMAX, AlgebricksConfig.PLAQUE_DISTINCT_NOTINMAX_DEFAULT);
+    }
+
+    public void setPlaqueDistinctNotInMax(int v) {
+        setInt(PLAQUE_DISTINCT_NOTINMAX, v);
+    }
+
+    public String getPlaqueDistinctFlush() {
+        return getString(PLAQUE_DISTINCT_FLUSH, AlgebricksConfig.PLAQUE_DISTINCT_FLUSH_DEFAULT);
+    }
+
+    public void setPlaqueDistinctFlush(String v) {
+        setString(PLAQUE_DISTINCT_FLUSH, v);
     }
 }

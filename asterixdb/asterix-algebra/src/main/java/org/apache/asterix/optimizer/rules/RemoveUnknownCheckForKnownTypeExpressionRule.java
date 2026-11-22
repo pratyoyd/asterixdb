@@ -59,6 +59,10 @@ public class RemoveUnknownCheckForKnownTypeExpressionRule implements IAlgebraicR
         }
 
         SelectOperator selectOp = (SelectOperator) op;
+        // PLAQUE DISTINCT: the condition only keeps the key variable in use; as TRUE the variable gets inlined away
+        if (Boolean.TRUE.equals(selectOp.getAnnotations().get("plaque-distinct"))) {
+            return false;
+        }
         return processExpression(context, selectOp, selectOp.getCondition());
     }
 

@@ -1,7 +1,9 @@
 package org.apache.asterix.runtime.operators.plaque;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.asterix.dataflow.data.nontagged.comparators.AGenericAscBinaryComparatorFactory;
@@ -33,7 +35,34 @@ public final class PlaqueThresholdCCState {
     private final ConcurrentHashMap<String, java.util.Map<ByteArrayWrapper, ThresholdEntry>> groupEntries =
             new ConcurrentHashMap<>();
 
+    private static class DistinctEntry {
+        final PlaqueDistinctState.Delta seen = new PlaqueDistinctState.Delta();
+        final Set<ByteArrayWrapper> others = new HashSet<>();
+    }
+
+    private final ConcurrentHashMap<String, DistinctEntry> distinctEntries = new ConcurrentHashMap<>();
+
     private PlaqueThresholdCCState() {
+    }
+
+    /**
+     * Adds the values one node recorded to the job's DISTINCT seen-set.
+     * @return the values that were not in it yet, or {@code null} if there are none
+     */
+    public PlaqueDistinctState.Delta updateDistinct(JobId jobId, String handle, PlaqueDistinctState.Delta delta) {
+        DistinctEntry entry = distinctEntries.computeIfAbsent(makeKey(jobId, handle), k -> new DistinctEntry());
+        PlaqueDistinctState.Delta fresh = new PlaqueDistinctState.Delta();
+        synchronized (entry) {
+            fresh.longs.or(delta.longs);
+            fresh.longs.andNot(entry.seen.longs);
+            entry.seen.longs.or(fresh.longs);
+            for (byte[] o : delta.others) {
+                if (entry.others.add(new ByteArrayWrapper(o, 0, o.length))) {
+                    fresh.others.add(o);
+                }
+            }
+        }
+        return fresh.isEmpty() ? null : fresh;
     }
 
     public boolean update(JobId jobId, String handle, byte[] data, int len, boolean isMax) throws HyracksDataException {
@@ -103,6 +132,7 @@ public final class PlaqueThresholdCCState {
         String prefix = jobId.toString() + ":";
         entries.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
         groupEntries.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
+        distinctEntries.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
     }
 
     /**

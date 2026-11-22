@@ -76,6 +76,7 @@ import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.TableScanUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -155,9 +156,39 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
                             projectedSchema, schemaAtSnapshot, fileIoDescriptor, deleteCache(),
                             new HashMap<>(originalConfiguration), context.getTaskContext().getWarningCollector());
             reader.setPlaqueScanFilter(plaqueScanFilter);
+            reader.setPlaqueDistinctFilter(PlaqueIcebergDistinctScanFilter.create(originalConfiguration,
+                    schemaAtSnapshot, context.getTaskContext()));
+            reader.setPlaqueRowTest(
+                    PlaqueIcebergRowTest.create(originalConfiguration, schemaAtSnapshot, context.getTaskContext()));
+            reader.setPlaqueScanFlush(Boolean
+                    .parseBoolean(originalConfiguration.get(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FLUSH)));
             return reader;
         } catch (Exception e) {
             throw HyracksDataException.create(e);
+        }
+    }
+
+    /**
+     * Records the column's smallest lower and largest upper bound over the whole scan for the readers (the flat
+     * bitmap of the PLAQUE DISTINCT filter is sized from it), unless some file has no bounds for it.
+     */
+    private void putPlaqueDistinctRange(List<FileScanTask> tasks, Types.NestedField field) {
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        for (FileScanTask task : tasks) {
+            Long lower = PlaqueIcebergDistinctScanFilter.longBound(task.file(), field, false);
+            Long upper = PlaqueIcebergDistinctScanFilter.longBound(task.file(), field, true);
+            if (lower == null || upper == null) {
+                return;
+            }
+            min = Math.min(min, lower);
+            max = Math.max(max, upper);
+            LOGGER.info("plaque distinct bounds of {} in {}: {} to {}, {} rows", field.name(), task.file().location(),
+                    lower, upper, task.file().recordCount());
+        }
+        if (min <= max) {
+            originalConfiguration.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_MIN, Long.toString(min));
+            originalConfiguration.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_MAX, Long.toString(max));
         }
     }
 
@@ -362,6 +393,13 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
                 scan = variantFilter == null ? scan.includeColumnStats(Set.of(plaqueScanField))
                         : scan.includeColumnStats();
             }
+            // The PLAQUE DISTINCT filter needs them too, for its column (a query has one or the other).
+            Types.NestedField plaqueDistinctField = PlaqueIcebergDistinctScanFilter.supportedField(schemaAtSnapshot,
+                    configuration.get(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_FIELD));
+            if (plaqueDistinctField != null) {
+                scan = variantFilter == null ? scan.includeColumnStats(Set.of(plaqueDistinctField.name()))
+                        : scan.includeColumnStats();
+            }
             // TODO(iceberg-15384): remove — Iceberg does this during planning once the fix ships.
             // Compares each data file's manifest bounds for the requested variant sub-fields and returns false only
             // when they prove no row can match, so dropping those tasks is safe. Iceberg's own
@@ -380,6 +418,9 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
             // Split after the bounds check, so each file's manifest bounds are evaluated once rather than once per
             // split; the split tasks share their file's residual and deletes, so nothing is lost by splitting later.
             fileScanTasks.addAll(planScanTasks(plannedTasks, scan.targetSplitSize(), originalConfiguration));
+            if (plaqueDistinctField != null) {
+                putPlaqueDistinctRange(plannedTasks, plaqueDistinctField);
+            }
             partitionWorkLoadsBasedOnSize.addAll(distributeWorkLoad(fileScanTasks, getPartitionsCount()));
             LOGGER.info("iceberg scan of {}: {} data files planned into {} tasks over {} partitions, target split {}",
                     tableName, plannedTasks.size(), fileScanTasks.size(), getPartitionsCount(), scan.targetSplitSize());

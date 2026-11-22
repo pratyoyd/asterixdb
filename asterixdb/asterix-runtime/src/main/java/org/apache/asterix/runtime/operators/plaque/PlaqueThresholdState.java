@@ -1,6 +1,7 @@
 package org.apache.asterix.runtime.operators.plaque;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
 
 import org.apache.asterix.dataflow.data.nontagged.comparators.AGenericAscBinaryComparatorFactory;
 import org.apache.asterix.om.types.BuiltinType;
@@ -16,6 +17,10 @@ public class PlaqueThresholdState {
     private volatile int thresholdSnapshotLength;
     private volatile boolean initialized;
     private final AtomicBoolean dirty = new AtomicBoolean(false);
+    // row test inside the scan (MAX/MIN): rows asked, rows dropped, scans where the test could not be used
+    public final LongAdder scanRowsTested = new LongAdder();
+    public final LongAdder scanRowsDropped = new LongAdder();
+    public final LongAdder scanRowTestDeclines = new LongAdder();
 
     public PlaqueThresholdState(boolean isMax) {
         this(isMax, false);
@@ -63,9 +68,10 @@ public class PlaqueThresholdState {
         if (!initialized) {
             return true;
         }
+        // the array is always an exact-length copy; its own length, not the separate field, keeps value and length
+        // in step for a reader running while update() replaces them
         byte[] snap = thresholdSnapshot;
-        int snapLen = thresholdSnapshotLength;
-        int cmp = threadLocalComparator.compare(data, start, len, snap, 0, snapLen);
+        int cmp = threadLocalComparator.compare(data, start, len, snap, 0, snap.length);
         if (strictComparison) {
             return isMax ? cmp > 0 : cmp < 0;
         }

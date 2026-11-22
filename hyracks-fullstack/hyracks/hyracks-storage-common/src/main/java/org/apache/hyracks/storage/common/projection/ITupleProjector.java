@@ -21,9 +21,17 @@ package org.apache.hyracks.storage.common.projection;
 import java.io.DataOutput;
 import java.io.IOException;
 
+import org.apache.hyracks.api.util.HyracksThrowingAction;
 import org.apache.hyracks.dataflow.common.comm.io.ArrayTupleBuilder;
 import org.apache.hyracks.dataflow.common.data.accessors.ITupleReference;
 
 public interface ITupleProjector {
     ITupleReference project(ITupleReference tuple, DataOutput dos, ArrayTupleBuilder tb) throws IOException;
+
+    /**
+     * The scan's "hand on what you have" call. A projector whose reader drops rows (PLAQUE) may call it before each
+     * skip decision, so the rows it kept reach the operators that update the bound; the others ignore it.
+     */
+    default void setEarlyFlush(HyracksThrowingAction earlyFlush) {
+    }
 }

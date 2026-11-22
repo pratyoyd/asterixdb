@@ -56,6 +56,7 @@ import org.apache.asterix.runtime.projection.FunctionCallInformation;
 import org.apache.hyracks.api.context.IHyracksTaskContext;
 import org.apache.hyracks.api.exceptions.HyracksDataException;
 import org.apache.hyracks.api.exceptions.IWarningCollector;
+import org.apache.hyracks.api.util.HyracksThrowingAction;
 import org.apache.hyracks.data.std.api.IValueReference;
 import org.apache.hyracks.data.std.primitive.IntegerPointable;
 import org.apache.hyracks.storage.am.lsm.btree.column.api.AbstractColumnTupleReader;
@@ -73,6 +74,7 @@ public class QueryColumnMetadata extends AbstractColumnImmutableReadMetadata {
     private final IFieldNamesDictionary fieldNamesDictionary;
     private final PrimitiveColumnValuesReader[] primaryKeyReaders;
     private final IColumnFilterEvaluator normalizedFilterEvaluator;
+    private HyracksThrowingAction earlyFlush;
     private final List<IColumnRangeFilterValueAccessor> filterValueAccessors;
     private final IColumnIterableFilterEvaluator columnFilterEvaluator;
     private final List<IColumnValuesReader> filterColumnReaders;
@@ -107,6 +109,15 @@ public class QueryColumnMetadata extends AbstractColumnImmutableReadMetadata {
 
     public final PrimitiveColumnValuesReader[] getPrimaryKeyReaders() {
         return primaryKeyReaders;
+    }
+
+    /** The scan's "hand on what you have" call, before each leaf's skip decision; null when not wanted (PLAQUE). */
+    public final void setEarlyFlush(HyracksThrowingAction earlyFlush) {
+        this.earlyFlush = earlyFlush;
+    }
+
+    public final HyracksThrowingAction getEarlyFlush() {
+        return earlyFlush;
     }
 
     public final IColumnFilterEvaluator getRangeFilterEvaluator() {

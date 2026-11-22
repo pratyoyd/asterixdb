@@ -133,6 +133,11 @@ public class FilterAccessorProvider {
         return new UnionColumnFilterValueAccessorEvaluator(unionReaders, valueGetters);
     }
 
+    /** The filter column readers of path, created and registered on first use; empty if no component column has it. */
+    public List<IColumnValuesReader> getOrCreateColumnReaders(ARecordType path) throws HyracksDataException {
+        return createReaders(path);
+    }
+
     public void initializeFilterReaders() {
         // This primary key level reader will help us avoid skipping filter values when an anti-matter is encountered
         IColumnValuesReader primaryKeyLevelReader = readerFactory.createValueReader(ATypeTag.MISSING, 0, 1, true);

@@ -50,6 +50,16 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
     private boolean plaqueGroupBy;
     private ARecordType plaqueGroupByColumnPath;
 
+    // PLAQUE DISTINCT filter metadata (nullable)
+    private String plaqueDistinctColumnHandle;
+    private String plaqueDistinctColumnSet;
+    private int plaqueDistinctColumnLevel;
+    private ARecordType plaqueDistinctColumnPath;
+    private boolean plaqueDistinctColumnIsBigint;
+
+    // PLAQUE MAX/MIN row test inside the scan: the column (nullable); handle and direction are kept by the base class
+    private ARecordType plaqueRowTestPath;
+
     public ColumnDatasetProjectionFiltrationInfo(ARecordType recordRequestedType, ARecordType metaProjectedType,
             Map<String, FunctionCallInformation> sourceInformationMap, Map<ILogicalExpression, ARecordType> filterPaths,
             ILogicalExpression filterExpression, ILogicalExpression rangeFilterExpression) {
@@ -71,6 +81,15 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
         plaqueCrossExprFilterDirection = other.plaqueCrossExprFilterDirection;
         plaqueGroupBy = other.plaqueGroupBy;
         plaqueGroupByColumnPath = other.plaqueGroupByColumnPath;
+        plaqueDistinctColumnHandle = other.plaqueDistinctColumnHandle;
+        plaqueDistinctColumnSet = other.plaqueDistinctColumnSet;
+        plaqueDistinctColumnLevel = other.plaqueDistinctColumnLevel;
+        plaqueDistinctColumnPath = other.plaqueDistinctColumnPath;
+        plaqueDistinctColumnIsBigint = other.plaqueDistinctColumnIsBigint;
+        if (other.plaqueRowTestPath != null) {
+            setPlaqueRowTest(other.getPlaqueRowTestHandle(), other.isPlaqueRowTestIsMax(), other.plaqueRowTestPath);
+        }
+        setPlaqueScanFlush(other.isPlaqueScanFlush());
     }
 
     @Override
@@ -114,6 +133,11 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
             writer.append(" range-filter on: ");
             writer.append(rangeFilterExpression.toString());
         }
+
+        if (plaqueRowTestPath != null) {
+            writer.append(" plaque-row-test: ");
+            writer.append(plaqueRowTestString());
+        }
     }
 
     @Override
@@ -137,6 +161,10 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
 
         if (rangeFilterExpression != null) {
             generator.writeStringField("range-filter-on", rangeFilterExpression.toString());
+        }
+
+        if (plaqueRowTestPath != null) {
+            generator.writeStringField("plaque-row-test", plaqueRowTestString());
         }
     }
 
@@ -179,6 +207,53 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
         this.plaqueColumnPath = aggColumnPath;
         this.plaqueGroupBy = true;
         this.plaqueGroupByColumnPath = groupColumnPath;
+    }
+
+    /**
+     * The scan's column is the key of a SELECT DISTINCT with a PLAQUE DISTINCT filter.
+     *
+     * @param isBigint the column is declared BIGINT (else string); in both cases not nullable
+     */
+    public void setPlaqueDistinctColumn(String handle, String set, int level, ARecordType columnPath,
+            boolean isBigint) {
+        this.plaqueDistinctColumnHandle = handle;
+        this.plaqueDistinctColumnSet = set;
+        this.plaqueDistinctColumnLevel = level;
+        this.plaqueDistinctColumnPath = columnPath;
+        this.plaqueDistinctColumnIsBigint = isBigint;
+    }
+
+    public String getPlaqueDistinctColumnHandle() {
+        return plaqueDistinctColumnHandle;
+    }
+
+    public String getPlaqueDistinctColumnSet() {
+        return plaqueDistinctColumnSet;
+    }
+
+    public int getPlaqueDistinctColumnLevel() {
+        return plaqueDistinctColumnLevel;
+    }
+
+    public ARecordType getPlaqueDistinctColumnPath() {
+        return plaqueDistinctColumnPath;
+    }
+
+    public void setPlaqueRowTest(String handle, boolean isMax, ARecordType columnPath) {
+        setPlaqueScanRowTest(handle, isMax, columnPath.getFieldNames()[0]);
+        plaqueRowTestPath = columnPath;
+    }
+
+    public ARecordType getPlaqueRowTestPath() {
+        return plaqueRowTestPath;
+    }
+
+    private String plaqueRowTestString() {
+        return (isPlaqueRowTestIsMax() ? "MAX(" : "MIN(") + getPlaqueRowTestField() + "), " + getPlaqueRowTestHandle();
+    }
+
+    public boolean isPlaqueDistinctColumnBigint() {
+        return plaqueDistinctColumnIsBigint;
     }
 
     public boolean isPlaqueGroupBy() {

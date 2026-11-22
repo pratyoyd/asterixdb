@@ -226,10 +226,35 @@ public class CompilerProperties extends AbstractProperties {
                 BOOLEAN,
                 AlgebricksConfig.PLAQUE_PUSH_THROUGH_JOIN_DEFAULT,
                 "Push PLAQUE filter below hash-partition exchange through joins"),
+        COMPILER_PLAQUE_ROWFILTER(
+                BOOLEAN,
+                AlgebricksConfig.PLAQUE_ROW_FILTER_DEFAULT,
+                "PLAQUE MAX/MIN: drop rows that cannot beat the best value inside the scan"),
+        COMPILER_PLAQUE_SCANFLUSH(
+                BOOLEAN,
+                AlgebricksConfig.PLAQUE_SCAN_FLUSH_DEFAULT,
+                "PLAQUE: a scan whose row filter drops rows hands on what it kept before each leaf or file"),
         COMPILER_PLAQUE_EAGER_BATCH_SIZE(
                 INTEGER,
                 AlgebricksConfig.PLAQUE_EAGER_BATCH_SIZE_DEFAULT,
-                "Number of outer frames per eager flush in theta join mismatch detection");
+                "Number of outer frames per eager flush in theta join mismatch detection"),
+        COMPILER_PLAQUE_DISTINCT_SET(
+                STRING,
+                AlgebricksConfig.PLAQUE_DISTINCT_SET_DEFAULT,
+                "Seen-set of the PLAQUE DISTINCT filter: hash, flat or roaring"),
+        COMPILER_PLAQUE_DISTINCT_LEVEL(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_DISTINCT_LEVEL_DEFAULT,
+                "PLAQUE DISTINCT filter: 0 observer only, 1 + tuple filter, 2 + file skip, 3 + row-group skip, 4 + drop by dictionary entry"),
+        COMPILER_PLAQUE_DISTINCT_NOTINMAX(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_DISTINCT_NOTINMAX_DEFAULT,
+                "PLAQUE DISTINCT filter, level 3: largest seen-set sent to the Parquet reader as a NOT IN list"),
+        COMPILER_PLAQUE_DISTINCT_FLUSH(
+                STRING,
+                AlgebricksConfig.PLAQUE_DISTINCT_FLUSH_DEFAULT,
+                "PLAQUE DISTINCT filter, early sends: f = tuple filter after each frame, j = join after each probe "
+                        + "frame, o = observer passes early sends on");
 
         private final IOptionType type;
         private final Object defaultValue;
@@ -346,7 +371,14 @@ public class CompilerProperties extends AbstractProperties {
     public static final String COMPILER_PLAQUE_PROPAGATION_INTERVAL_KEY =
             Option.COMPILER_PLAQUE_PROPAGATION_INTERVAL.ini();
     public static final String COMPILER_PLAQUE_PUSH_THROUGH_JOIN_KEY = Option.COMPILER_PLAQUE_PUSH_THROUGH_JOIN.ini();
+    public static final String COMPILER_PLAQUE_ROW_FILTER_KEY = Option.COMPILER_PLAQUE_ROWFILTER.ini();
+    public static final String COMPILER_PLAQUE_SCAN_FLUSH_KEY = Option.COMPILER_PLAQUE_SCANFLUSH.ini();
     public static final String COMPILER_PLAQUE_EAGER_BATCH_SIZE_KEY = Option.COMPILER_PLAQUE_EAGER_BATCH_SIZE.ini();
+    public static final String COMPILER_PLAQUE_DISTINCT_SET_KEY = Option.COMPILER_PLAQUE_DISTINCT_SET.ini();
+    public static final String COMPILER_PLAQUE_DISTINCT_LEVEL_KEY = Option.COMPILER_PLAQUE_DISTINCT_LEVEL.ini();
+    public static final String COMPILER_PLAQUE_DISTINCT_NOTINMAX_KEY = Option.COMPILER_PLAQUE_DISTINCT_NOTINMAX.ini();
+
+    public static final String COMPILER_PLAQUE_DISTINCT_FLUSH_KEY = Option.COMPILER_PLAQUE_DISTINCT_FLUSH.ini();
 
     public static final int COMPILER_PARALLELISM_AS_STORAGE = 0;
     public static final String COMPILER_DELTALAKE_FILESPLITS_KEY = Option.COMPILER_DELTALAKE_FILESPLITS.ini();

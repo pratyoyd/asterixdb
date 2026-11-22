@@ -53,6 +53,7 @@ public class RecordDataFlowController<T> extends AbstractDataFlowController {
             ArrayTupleReference tupleRef = tupleFilterExists ? new ArrayTupleReference() : null;
             ReferenceFrameTupleReference frameTupleRef = tupleFilterExists ? new ReferenceFrameTupleReference() : null;
             TupleForwarder tupleForwarder = new TupleForwarder(ctx, writer);
+            recordReader.setEarlyFlush(tupleForwarder::flushIfNotEmpty);
             while ((outputLimit < 0 || processedTuples < outputLimit) && recordReader.hasNext()) {
                 IRawRecord<? extends T> record = recordReader.next();
                 tb.reset();

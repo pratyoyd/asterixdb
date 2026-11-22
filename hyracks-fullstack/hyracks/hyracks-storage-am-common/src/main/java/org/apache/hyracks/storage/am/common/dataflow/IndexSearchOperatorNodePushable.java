@@ -117,6 +117,7 @@ public abstract class IndexSearchOperatorNodePushable extends AbstractUnaryInput
     protected long outputCount = 0;
     protected boolean finished = false;
     protected final ITupleProjector tupleProjector;
+    private long earlySends;
     protected final ITuplePartitioner tuplePartitioner;
     protected final int[] partitions;
     protected final Int2IntMap storagePartitionId2Index = new Int2IntOpenHashMap();
@@ -182,6 +183,7 @@ public abstract class IndexSearchOperatorNodePushable extends AbstractUnaryInput
         }
 
         tupleProjector = projectorFactory.createTupleProjector(ctx);
+        tupleProjector.setEarlyFlush(this::earlyFlush);
         tuplePartitioner = tuplePartitionerFactory == null ? null : tuplePartitionerFactory.createPartitioner(ctx);
     }
 
@@ -244,6 +246,7 @@ public abstract class IndexSearchOperatorNodePushable extends AbstractUnaryInput
         }
 
         tupleProjector = projectorFactory.createTupleProjector(ctx);
+        tupleProjector.setEarlyFlush(this::earlyFlush);
         tuplePartitioner = tuplePartitionerFactory == null ? null : tuplePartitionerFactory.createPartitioner(ctx);
     }
 
@@ -479,8 +482,20 @@ public abstract class IndexSearchOperatorNodePushable extends AbstractUnaryInput
         appender.flush(writer);
     }
 
+    /** Called by the reader between rows (PLAQUE): hand on the rows kept so far, if any. */
+    private void earlyFlush() throws HyracksDataException {
+        if (appender.getTupleCount() > 0) {
+            earlySends++;
+            appender.flush(writer);
+        }
+    }
+
     @Override
     public void close() throws HyracksDataException {
+        if (earlySends > 0) {
+            LOGGER.info("plaque scan early sends: {} (partitions {})", earlySends,
+                    java.util.Arrays.toString(partitions));
+        }
         Throwable failure = flushFrame();
         failure = releaseResources(failure);
         failure = CleanupUtils.close(writer, failure);

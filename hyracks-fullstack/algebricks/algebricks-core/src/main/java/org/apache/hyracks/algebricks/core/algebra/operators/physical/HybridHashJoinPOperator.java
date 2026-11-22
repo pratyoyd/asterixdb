@@ -29,6 +29,7 @@ import org.apache.hyracks.algebricks.core.algebra.base.IHyracksJobBuilder;
 import org.apache.hyracks.algebricks.core.algebra.base.ILogicalOperator;
 import org.apache.hyracks.algebricks.core.algebra.base.IOptimizationContext;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalVariable;
+import org.apache.hyracks.algebricks.core.algebra.base.OperatorAnnotations;
 import org.apache.hyracks.algebricks.core.algebra.base.PhysicalOperatorTag;
 import org.apache.hyracks.algebricks.core.algebra.expressions.IExpressionRuntimeProvider;
 import org.apache.hyracks.algebricks.core.algebra.expressions.IVariableTypeEnvironment;
@@ -133,6 +134,11 @@ public class HybridHashJoinPOperator extends AbstractHashJoinPOperator {
         opDesc = generateOptimizedHashJoinRuntime(context, joinOp, inputSchemas, keysLeft, keysRight,
                 leftHashFunFamilies, rightHashFunFamilies, comparatorFactory, reverseComparatorFactory,
                 leftPredEvalFactory, rightPredEvalFactory, recDescriptor, spec);
+        Object flushProbeOutput = op.getAnnotations().get(OperatorAnnotations.FLUSH_PROBE_OUTPUT);
+        if (flushProbeOutput != null) {
+            ((OptimizedHybridHashJoinOperatorDescriptor) opDesc).setLogProbeFrames(true);
+            ((OptimizedHybridHashJoinOperatorDescriptor) opDesc).setFlushProbeOutput((Boolean) flushProbeOutput);
+        }
         opDesc.setSourceLocation(op.getSourceLocation());
         contributeOpDesc(builder, (AbstractLogicalOperator) op, opDesc);
 
