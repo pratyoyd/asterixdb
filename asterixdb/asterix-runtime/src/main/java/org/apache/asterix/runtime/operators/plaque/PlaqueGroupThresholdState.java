@@ -37,6 +37,11 @@ public class PlaqueGroupThresholdState {
     // Track which raw group key owns each normalized key, to detect collisions
     private final ConcurrentHashMap<Long, ByteArrayWrapper> normalizedKeyOwners = new ConcurrentHashMap<>();
 
+    // Type of the best values in normalizedMap; the page filter is off once a value has no stored form or the
+    // values are of more than one type
+    private volatile ATypeTag pageFilterAggType;
+    private volatile boolean pageFilterOff;
+
     private final AtomicBoolean dirty = new AtomicBoolean(false);
     private final int maxGroups;
 
@@ -102,6 +107,12 @@ public class PlaqueGroupThresholdState {
 
     private void updateNormalizedMap(ByteArrayWrapper gk, byte[] groupKey, int gStart, int gLen, byte[] aggValue,
             int aStart, int aLen) {
+        ATypeTag aggType = normalizableType(aggValue, aStart, aLen);
+        if (aggType == null || (pageFilterAggType != null && pageFilterAggType != aggType)) {
+            pageFilterOff = true;
+            return;
+        }
+        pageFilterAggType = aggType;
         long normGK = normalize(groupKey, gStart, gLen);
         long normThreshold = normalize(aggValue, aStart, aLen);
 
@@ -152,7 +163,7 @@ public class PlaqueGroupThresholdState {
      * Returns null if the group is unseen or the normalized key is poisoned (collision).
      */
     public Long getNormalizedThreshold(long normalizedGroupKey) {
-        if (poisonedNormalizedKeys.contains(normalizedGroupKey)) {
+        if (pageFilterOff || poisonedNormalizedKeys.contains(normalizedGroupKey)) {
             return null;
         }
         return normalizedMap.get(normalizedGroupKey);
@@ -212,7 +223,37 @@ public class PlaqueGroupThresholdState {
         return gk.getBytes();
     }
 
+    /** The type of the best values the page filter may compare, or null when it must keep every leaf. */
+    public ATypeTag getPageFilterAggType() {
+        return pageFilterOff ? null : pageFilterAggType;
+    }
+
     // ---- Normalization (matches zone map scheme) ----
+
+    /** The type of a value that {@link #normalize} turns into the stored min/max form, or null if it cannot. */
+    static ATypeTag normalizableType(byte[] data, int start, int len) {
+        if (len < 2) {
+            return null;
+        }
+        ATypeTag typeTag = ATypeTag.VALUE_TYPE_MAPPING[data[start] & 0xFF];
+        if (typeTag == null) {
+            return null;
+        }
+        switch (typeTag) {
+            case DOUBLE:
+            case BIGINT:
+                return len >= 9 ? typeTag : null;
+            case INTEGER:
+                return len >= 5 ? typeTag : null;
+            case SMALLINT:
+                return len >= 3 ? typeTag : null;
+            case TINYINT:
+            case STRING:
+                return typeTag;
+            default:
+                return null;
+        }
+    }
 
     /**
      * Normalize AsterixDB typed bytes to a long matching the column filter normalization scheme.

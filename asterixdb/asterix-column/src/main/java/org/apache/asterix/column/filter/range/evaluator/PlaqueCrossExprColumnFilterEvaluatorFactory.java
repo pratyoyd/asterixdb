@@ -82,6 +82,11 @@ public class PlaqueCrossExprColumnFilterEvaluatorFactory implements IColumnRange
                     || colType == org.apache.asterix.om.types.ATypeTag.TINYINT);
         }
 
+        if (!isIntegerColumn && !PlaqueZoneMapOrder.storedAsDoubleBits(pageAccessor.getTypeTag())) {
+            // the bound is a number and cannot be compared with the stored min/max of a non-numeric column
+            return TrueColumnFilterEvaluator.INSTANCE;
+        }
+
         PlaqueThresholdState thresholdState = null;
         PlaqueBuildSideMinState buildSideState = null;
         org.apache.hyracks.api.context.IHyracksTaskContext ctx = filterAccessorProvider.getTaskContext();
@@ -176,20 +181,32 @@ public class PlaqueCrossExprColumnFilterEvaluatorFactory implements IColumnRange
                     return true;
             }
 
+            if (Double.isNaN(bound)) {
+                return true;
+            }
+
             // Normalize bound to match zone map normalization
             // BIGINT zone maps store raw longs; DOUBLE zone maps store doubleToLongBits
-            long normalizedBound = isIntegerColumn ? (long) bound : Double.doubleToLongBits(bound);
+            boolean greater = filterDirection == PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER;
+            long normalizedBound;
+            if (isIntegerColumn) {
+                // for an integer v: v > bound is v > floor(bound), and v < bound is v < ceil(bound)
+                normalizedBound = (long) (greater ? Math.floor(bound) : Math.ceil(bound));
+            } else {
+                normalizedBound = Double.doubleToLongBits(bound);
+            }
             long pageValue = pageAccessor.getNormalizedValue();
 
             // Filter decision
+            int cmp = PlaqueZoneMapOrder.compare(pageAccessor.getTypeTag(), pageValue, normalizedBound);
             boolean pass;
-            if (filterDirection == PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER) {
+            if (greater) {
                 // For MAX(a - b): keep page if pageMax(a) > bound
                 // Skip page if pageMax(a) <= bound
-                pass = pageValue > normalizedBound;
+                pass = cmp > 0;
             } else {
                 // For MIN(a - b): keep page if pageMin(a) < bound
-                pass = pageValue < normalizedBound;
+                pass = cmp < 0;
             }
 
             if (!pass) {

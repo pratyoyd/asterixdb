@@ -9,6 +9,7 @@ import org.apache.asterix.column.filter.range.IColumnRangeFilterEvaluatorFactory
 import org.apache.asterix.column.filter.range.IColumnRangeFilterValueAccessor;
 import org.apache.asterix.column.filter.range.accessor.NoOpColumnRangeFilterValueAccessor;
 import org.apache.asterix.om.types.ARecordType;
+import org.apache.asterix.om.types.ATypeTag;
 import org.apache.asterix.runtime.operators.plaque.PlaqueGroupThresholdState;
 import org.apache.asterix.runtime.operators.plaque.PlaqueThresholdRegistry;
 import org.apache.hyracks.api.exceptions.HyracksDataException;
@@ -57,6 +58,10 @@ public class PlaqueGroupByColumnFilterEvaluatorFactory implements IColumnRangeFi
         if (groupMinAccessor == NoOpColumnRangeFilterValueAccessor.INSTANCE
                 || groupMaxAccessor == NoOpColumnRangeFilterValueAccessor.INSTANCE
                 || aggAccessor == NoOpColumnRangeFilterValueAccessor.INSTANCE) {
+            return TrueColumnFilterEvaluator.INSTANCE;
+        }
+        // a column that is absent, nested or of mixed types in this component has no single stored min/max
+        if (groupMinAccessor.getTypeTag() == ATypeTag.MISSING || aggAccessor.getTypeTag() == ATypeTag.MISSING) {
             return TrueColumnFilterEvaluator.INSTANCE;
         }
 
@@ -128,13 +133,19 @@ public class PlaqueGroupByColumnFilterEvaluatorFactory implements IColumnRangeFi
                 return true; // unseen group or poisoned key
             }
 
+            ATypeTag bestType = state.getPageFilterAggType();
+            if (bestType == null || !PlaqueZoneMapOrder.sameStoredForm(bestType, aggAccessor.getTypeTag())) {
+                return true; // the best values cannot be compared with this column's stored min/max
+            }
+
             long pageAggValue = aggAccessor.getNormalizedValue();
 
             boolean pass;
+            int cmp = PlaqueZoneMapOrder.compare(aggAccessor.getTypeTag(), pageAggValue, normalizedThreshold);
             if (isMax) {
-                pass = pageAggValue >= normalizedThreshold;
+                pass = cmp >= 0;
             } else {
-                pass = pageAggValue <= normalizedThreshold;
+                pass = cmp <= 0;
             }
 
             if (!pass) {

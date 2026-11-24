@@ -120,6 +120,16 @@ public class PlaqueColumnFilterEvaluatorFactory implements IColumnRangeFilterEva
                 return true;
             }
 
+            ATypeTag columnType = pageAccessor.getTypeTag();
+            if (ATypeTag.VALUE_TYPE_MAPPING[snapshot[0]] != columnType) {
+                // the stored min/max is normalized for the column type and cannot be compared with another type
+                return true;
+            }
+            if (columnType != ATypeTag.STRING
+                    && (columnType != ATypeTag.DOUBLE && columnType != ATypeTag.BIGINT || snapshot.length < 9)) {
+                // normalizeThreshold has no stored form for this value
+                return true;
+            }
             long normalizedThreshold = normalizeThreshold(snapshot);
             long pageValue = pageAccessor.getNormalizedValue();
 
@@ -134,10 +144,10 @@ public class PlaqueColumnFilterEvaluatorFactory implements IColumnRangeFilterEva
             boolean pass;
             if (isMax) {
                 // For MAX: skip if pageMax < threshold (no tuple on this page can beat the threshold)
-                pass = pageValue >= normalizedThreshold;
+                pass = PlaqueZoneMapOrder.compare(columnType, pageValue, normalizedThreshold) >= 0;
             } else {
                 // For MIN: skip if pageMin > threshold (no tuple on this page can beat the threshold)
-                pass = pageValue <= normalizedThreshold;
+                pass = PlaqueZoneMapOrder.compare(columnType, pageValue, normalizedThreshold) <= 0;
             }
 
             if (!pass) {
