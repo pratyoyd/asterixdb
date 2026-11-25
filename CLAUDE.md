@@ -1,38 +1,73 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code in this repository: a fork of Apache AsterixDB that holds two research projects.
 
-## Project Overview
+- **Baleen** (internal name PLAQUE): filters a query learns while it runs. This is the active project.
+- **SmartRabbit**: interactive query processing. Separate project; do not bring it up unless the user does.
 
-**SmartRabbit** is a research prototype for interactive query processing built on top of Apache AsterixDB. It executes two competing query plans concurrently — an interactive (index-based, fast partial results) plan and a blocking (full scan, complete results) plan — and switches between them via file-based signaling. The project includes a DuckDB benchmark harness for comparative evaluation.
+## Read first
 
-## Build Commands
+**`plaque/STATE.md`** is the current state of Baleen: what is built, results, known defects, roadmap, terms,
+working rules. Read it at the start of every Baleen session. It is shared with the Claude desktop Project and
+wins over any stored memory. Update it together with each day's write-up.
 
-Build from the `asterixdb/` subdirectory (not the repo root):
+`plaque/` is a worktree of the orphan branch `plaque-docs` and is ignored on this branch. Design notes and
+results are committed there, never on the code branch.
+
+## Rules
+
+- Never `git add -A`; add files by name. Never track `plaque/` or `.claude/` on the code branch.
+- Commit messages: short, no Co-Authored-By line. Commit or push only when the user asks.
+- Never wipe node controller storage. The harness-based tests (`SqlppExecutionTest`, `OptimizerTest` and
+  friends) clean the storage in `asterix-app/src/test/resources/cc.conf`, which is the benchmark data: do not
+  run them without a separate test config and the user's OK. Plain JUnit unit tests are fine.
+- Do not load native tables with `INSERT INTO ... SELECT` (it halts the server on this build); use
+  `LOAD DATASET`.
+- Before designing, read what the code already has and report it. Check optimizer rule firing order and
+  interactions before changing a rule.
+- A filter must not silently switch off in a common query shape; build the general case or ask first.
+- Benchmarks: plan approved first, 6 runs per configuration including Baleen off, full query text recorded.
+
+## Build
+
+Build `hyracks-fullstack` first with `install`; `asterixdb/` resolves hyracks from `~/.m2`.
 
 ```bash
-# Full build (skip tests/RAT/checkstyle for development)
-cd asterixdb/
-mvn clean package -DskipTests -DskipRat -Dlicense.skip=true -Dcheckstyle.skip=true
-
-# Run tests for a single module (e.g., asterix-app)
-cd asterixdb/asterix-app
-mvn test -DskipRat -Dlicense.skip=true -Dcheckstyle.skip=true
-
-# Run a single test class
-mvn test -DskipRat -Dlicense.skip=true -Dcheckstyle.skip=true -Dtest=TestClassName
+mvn -o -B install -DskipTests -Drat.skip=true -Dlicense.skip=true -Dcheckstyle.skip=true -Dmaven.gitcommitid.nativegit=true
 ```
 
-Requires: JDK 11+ (compiles targeting Java 21), Maven 3.3.9+, Python 3.6+.
+- `-Drat.skip=true` is required (`-DskipRat` does nothing here).
+- `-Dmaven.gitcommitid.nativegit=true` is needed because this tree is a git worktree.
+- One changed module: add `-pl <module>`; about 20 s per module.
+- Unit tests: surefire's JUnit provider is not in the offline `~/.m2`. Use
+  `mvn -o test-compile dependency:build-classpath` and `java -cp ... org.junit.runner.JUnitCore <class>`.
 
-## Running AsterixDB Locally
+## Benchmark server
 
-```bash
-java -cp asterixdb/asterix-server/target/asterix-server-*-binary-assembly.jar \
-  org.apache.asterix.api.common.AsterixHyracksIntegrationUtil
-```
+One JVM, `org.apache.asterix.api.common.AsterixHyracksIntegrationUtil`, started from `asterixdb/asterix-app`
+with `-Xmx64g -Dconf.path=../../../target/cc-bench.conf`. Query service: `http://localhost:19002/query/service`.
 
-Or search for `AsterixHyracksIntegrationUtil.java` in your IDE and run it directly. Configuration (buffer cache size, partition count, etc.) is in `asterixdb/src/test/resources/cc-main.conf`.
+- It loads changed modules from the jars in `~/.m2`: stop it with `kill -TERM <pid>` before `mvn install`, after
+  saving `/proc/<pid>/cmdline` to restart with the same command.
+- Logs: `/scratch/asterixdb_eightynode/build_logs/`.
+- Iceberg services (S3Mock, Nessie): `/scratch/asterixdb_eightynode/iceberg/start.sh`.
+
+## Baleen code map
+
+- Rules: `asterixdb/asterix-algebra/.../optimizer/rules/PlaqueRewriteRule.java` (matches the query shapes, adds
+  tuple filters), `PlaquePageFilterRule.java` (attaches page / file skipping and row tests to scans)
+- Runtime: `asterixdb/asterix-runtime/.../operators/plaque/`
+- Native columnar filters: `asterixdb/asterix-column/.../filter/`
+- Iceberg reader side: `asterixdb/asterix-external-data` (`PlaqueIcebergScanFilter`, `IcebergFileRecordReader`)
+- Settings: `compiler.plaque.enabled`, `compiler.plaque.rowfilter`, `compiler.plaque.scanflush`
+
+## Repository structure
+
+- `hyracks-fullstack/`: execution engine (Hyracks) and algebraic optimizer (Algebricks)
+- `asterixdb/`: SQL++ compiler, optimizer rules, runtime operators, server
+- `duckdb/`: SSB experiments on DuckDB (SmartRabbit)
+
+# SmartRabbit
 
 ## Running SmartRabbit Experiments
 
