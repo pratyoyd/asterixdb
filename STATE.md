@@ -276,6 +276,10 @@ Kept:
   and saturation. Oracle's duplicate-elimination patent is the narrower case of saturation (it needs post-join
   references to be join keys). Rank join needs sorted inputs; Baleen doesn't, but it still visits every page's
   metadata.
+- Snowflake, more precisely (2026-11-28, `2026_11_28_PLAQUE_IDEAS_SNOWFLAKE_PRUNING_WAND.md`): its only
+  advancing bound is the top-k boundary, for one table feeding one TopK with no pipeline breaker between them;
+  join pruning uses a static build-side summary. Its top-k pruning is Block-Max WAND on a single column.
+  Baleen's cross-table expression bound is the closer match to multi-list WAND; cite it that way.
 - Showcase beyond TPC: semantic / LLM operators (SemBench `DISTINCT city ... WHERE AI.IF(...)`), where saturation
   cuts LLM calls, and remote Iceberg, measured in bytes and dollars.
 - Patent: the user considered filing on saturation (DISTINCT over hash join) before publishing **(to confirm)**.
