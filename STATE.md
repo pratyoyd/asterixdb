@@ -214,8 +214,9 @@ the right. Use real attribute names (`cs_item_sk`, not "the item key"). Benchmar
 - **Classification used in the advisor deck (late October):** reason (saturation vs. invalidation), target
   (within groups, on group keys, on the aggregate of groups), placement (where the filter can sit, including
   whether a plan change is needed). A 12-axis version was rejected as unworkable.
-- **Helper structure** was argued down as a separate formal concept: "reach" and "ceiling" already cover it
-  **(to confirm)**. Section 6 still uses the word for the implementation scope, which is fine as plain language.
+- **Helper structures are part of the paper** (user, 2026-11-28). They are a ceiling source next to envelopes
+  (e.g. per-key min `ps_supplycost` as a ceiling on a `lineitem` row). An earlier line here said the concept was
+  argued down; that was Claude's suggestion in the Nov 5 chat, not the user's decision, and is withdrawn.
 - **SIP from finished pipelines** (the advisor's objection): resolved by keeping the existing "pipeline answer"
   definition; outputs of finished pipelines count as inputs the current pipeline has already observed.
 - **Safety:** stale bounds and loose ceilings only under-prune, never wrongly prune; no synchronization beyond
@@ -286,7 +287,6 @@ Kept:
 
 Rejected:
 - DOLAP short paper (advisor dropped it); an Iceberg + DISTINCT experiments paper (too narrow).
-- Helper structure as a separate formal concept (see 9.2).
 - Framing Baleen as generally beating Snowflake.
 - Leading with the theta-join 21.8x number.
 
