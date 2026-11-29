@@ -255,10 +255,35 @@ the right. Use real attribute names (`cs_item_sk`, not "the item key"). Benchmar
   operator; the harness ran in a chat sandbox and **is not in any repo that I know of (to confirm)**.
 - **DISTINCT over a join (same section):** 1,000 groups saturated by row 23,410 of 20 million (0.12%), matching
   the coupon-collector estimate.
-- **TPC-H predicate gap (`TPCH_PREDICATE_GAP.md`, DuckDB 1.5.6, SF1 and SF10):** DuckDB does 6.5 to 7.6x the
-  minimum work. 10 of 22 queries have a gap only an operator-induced bound can close (Q2, Q3, Q10, Q11, Q15, Q17,
-  Q18, Q20, Q21, Q22), and top-k gaps grow about 10x from SF1 to SF10. Code: `ladder.py` plus one module per
-  query, delivered as a zip in chat, not in the repo.
+- **TPC-H predicate gap (`TPCH_PREDICATE_GAP.md` in the Project, measured 2026-10-14):** how much more work
+  DuckDB does than a query strictly needs.
+  - *Setup.* DuckDB 1.5.6, dbgen data at SF1 and SF10, all 22 queries checked against dbgen's SF1 reference
+    answers. Work is counted as tuples per relation instance, from lineage rewrites with explicit row ids.
+    Pages are 4K-tuple granules in dbgen order.
+  - *Levels.* L0 raw. L1 local predicates. L2 what DuckDB's scans actually emit (after pushed predicates,
+    dynamic min/max and Bloom filters from build sides; predicates evaluated above the scan count as
+    unfiltered). L3 full semi-join reduction, i.e. the Yannakakis / predicate-transfer fixpoint. L4a adds the
+    final value of each non-top-k operator filter (HAVING, MIN/MAX, comparison to an aggregate) as a known
+    predicate. L4b, the minimum, adds the top-k cutoff (SUM/COUNT/AVG keep whole surviving groups, MIN/MAX keep
+    only the argmin/argmax rows); this is what a fully converged advancing bound could reach.
+  - *Workload totals.* SF1: DuckDB 70.5M tuples, semi-join 24.0M, minimum 9.26M, so DuckDB is 7.6x the minimum
+    and the semi-join 2.6x. SF10: 602.6M, 240.0M, 92.2M, so 6.5x and 2.6x. Pages touched, semi-join vs.
+    minimum: 92.2% vs. 62.1% at SF1, 91.9% vs. 54.7% at SF10. Q1, Q9 and Q13 dominate the totals and have no
+    gap at any level.
+  - *Bound gap* (semi-join ÷ minimum, SF10), 10 of 22 queries: Q18 84,983x, Q15 53,235x, Q3 5,696x, Q10
+    4,420x, Q2 57x, Q21 36x, Q22 2.0x, Q11 1.9x, Q17 1.9x, Q20 1.3x. Only an operator-induced bound closes it.
+  - *Grows with scale.* Top-k gaps grow about 10x from SF1 to SF10 (Q3 597x to 5,696x, Q10 524x to 4,420x,
+    Q15 6,894x to 53,235x, Q18 14,915x to 84,983x, Q2 5.8x to 57x, Q21 3.9x to 36x), because top-k lineage
+    stays about the same size while the tables grow.
+  - *Predicate-transfer gap* (DuckDB ÷ semi-join), largest: Q19 968x, Q20 705x, Q17 484x, Q2 288x, Q7 125x,
+    Q21 94x. Plan-dependent: Q8 is 564x at SF1 but 8.7x at SF10.
+  - *Semi-joins save join work, not pages.* Q3 `lineitem` keeps 99.97% of pages at the semi-join level but
+    0.07% at the minimum. Only Q19 (7.5%) and Q20 (24%) skip many pages through semi-joins.
+  - *DuckDB already transfers IN-subquery results at runtime:* at SF1 Q18's outer `lineitem` and `orders` scans
+    fall below the semi-join level, though the HAVING subquery still scans all of `lineitem`; at SF10 its plan
+    does not do this.
+  - *Code.* `ladder.py` (levels, page mapping, DuckDB profiling, answer check) plus one lineage module per
+    query, delivered as a zip in chat. Not in any repo, so the experiment can't be rerun from here as is.
 - **Does DuckDB work continue?** Open. In early November the user was weighing AsterixDB against DuckDB as the
   engine. Findings then: DuckDB can take injected plans (`OptimizerExtension`, `LogicalExtensionOperator`) but
   still picks join algorithms itself; `PhysicalTopN` already does zone-map dynamic filtering for one sort key;
