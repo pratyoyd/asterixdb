@@ -1,6 +1,6 @@
 # Baleen: current state
 
-Last updated: 2026-11-24.
+Last updated: 2026-11-29 (section 8: paper introduction note, TPC-H gap rerun and its code added; nothing else changed).
 
 **Two halves.** Sections 1 to 8 are the implementation half, written by Claude Code from the code on branch
 `baleen` and the dated notes in this folder. Section 9 is the ideation half (theory, paper, framing, decisions
@@ -53,11 +53,11 @@ Filter ids are those of `2026_11_21_PLAQUE_LONG_TERM_FILTER_PLAN.md`.
 
 | Id | Filter | What the rule accepts | Native columnar | Iceberg |
 |---|---|---|---|---|
-| E1 | Scalar MAX / MIN | One aggregate, one column; crosses inner and left outer joins | Page skip, row test in the scan, scan flush | File and row-group skip, row test, scan flush |
+| E1 | Scalar MAX / MIN | The only aggregate, one column; crosses inner and left outer joins | Page skip (not on string columns), row test in the scan, scan flush | File and row-group skip, row test, scan flush |
 | E2 | MAX / MIN of `a ± b` across a join | Binary add or subtract | Page and exchange filter | Tuple filter only (1.25x) |
-| E3 | Top-K of `a ± b` across a join | DESC only, one sort key | Built; not rerun since the upstream merge | Not built |
+| E3 | Top-K of `a ± b` across a join | DESC only, one sort key, inner join | Built; results checked 2026-11-24, no benchmark since the upstream merge | Not built |
 | E4 | Theta join | One comparison between two columns | Benchmarked | Benchmarked |
-| E5 | GROUP BY MAX / MIN | One group key | Tuple filter; page skip only on clustered layout | Tuple filter only |
+| E5 | GROUP BY MAX / MIN | One group key, the only aggregate | Tuple filter; page skip only for a numeric key declared without `?`, on clustered layout | Tuple filter only |
 | E6 | DISTINCT | One expression, probe side | Levels 1, 2, 4 | Levels 0 to 4 |
 | R1a | Row test inside the scan for scalar MAX / MIN | see E1 | Any top-level field, any type | int, long, float, double |
 
@@ -66,6 +66,13 @@ Settings (all per query, sent as `SET` statements): `compiler.plaque.enabled`, `
 file). All default to true. "Baleen off" always means the same build with `compiler.plaque.enabled` false.
 
 Plain Top-K on one column is **not** matched today (read from the rule, not run).
+
+Since 2026-11-24 every filter is attached only when (`2026_11_24_PLAQUE_WHEN_FILTERS_APPLY.md`, section 1): the
+learning operator computes nothing else from the rows; it is not inside a nested plan (aggregate of a multi-key
+GROUP BY, correlated subquery); only row-passing operators lie between the drop point and it (not ORDER, LIMIT,
+GROUP BY, window, UNION). Native leaf skipping additionally needs a declared, non-string field of the scan it is
+attached to. User's direction that day: where native storage cannot support a filter (string min/max is a
+4-character prefix, no null count per leaf), the filter is off there; storage is not changed for it.
 
 ## 4. Headline results
 
@@ -101,6 +108,34 @@ Iceberg, all experiments of 15 to 22 November (`2026_11_23_PLAQUE_ICEBERG_EXPERI
 
 The last two rows are where Baleen does little on Iceberg today.
 
+### Helper structure, state on 2026-11-26 evening (details: 2026_11_26_PLAQUE_HELPER_STRUCTURE_ROUND1.md, sections 10 to 13)
+
+- Three fixes built, tested, installed, not committed: Iceberg Part read by 3 readers (table property), one Bloom
+  test per row on native, Iceberg readers leave an open file at the stop. Server log: build_logs/asterix_helper4.log.
+- Smaller test (Q2, Q4, Q6, native and Iceberg, A/J/B, 6 runs): Iceberg B 8.0/7.6/8.5 s -> 2.2/3.6/2.3 s. Results in
+  build_logs/helper_fixes_2026_11_26. The stopped full rerun (helper_round1b_2026_11_26, 91 runs) is not used.
+- J slower than Baleen off on native: mainly the scan's early hand-on at every page (compiler.plaque.scanflush),
+  which is useless with the Bloom filter alone. Not fixed yet.
+- Alive keys (the inverse test), agreed by the user and built 2026-11-27, not committed: details in
+  2026_11_27_PLAQUE_HELPER_ALIVE_KEYS.md, HLD and LLD amendments of that date. Level 1 (BIGINT keys, 64-bit Roaring
+  bitmap) built for C1 and C2; level 2 (sorted positions for strings and other types) agreed, not built.
+  Server runs this build, log build_logs/asterix_helper7.log.
+- C test at scale factor 10 (Orders join on Iceberg, build_logs/helper_alive_sf10_2026_11_27): A 36.9 s, B 29.7 s,
+  C1 walk 1000 52.8 s, C2 55.6 s. C skips 22 to 27 of 30 Lineitem files but the walk and the list cost more than
+  that saves on a 15-million-row R. Open design question for the user: walk back-off or walking only alive keys.
+- Scale factor 100 Iceberg tables loaded 2026-11-27: baleen_ice.lineitem_100 (301 files), orders_100 (75),
+  part_100 (10). Experiments running since 02:38 on 2026-11-27 in build_logs/helper_sf100_2026_11_27 (driver.sh,
+  three phases, C configurations last, stops at the first failed run; file STOPPED says so if it did).
+  User's rule for this run: do not increase any memory.
+  Phase 1 (A, J, B) done 12:56, 126 measured runs, all correct; tables in section 9 of
+  2026_11_27_PLAQUE_HELPER_ALIVE_KEYS.md. B against A: Q1 16.8x, Q2 17.4x, Q4 14.2x, Q6 20.9x (stop fires, 289 to
+  297 of 301 Lineitem files skipped); Q7 1.08x (61 to 72 files skipped); Q3 0.95x and Q5 0.99x (no file skipped).
+  J against A: 0.90x to 1.03x. Phase 2 STOPPED at 17:13 on the first failed run: Q7, C1 walk 100000, run 1 timed out at 7200 s (section 10
+  of that note; Q1, Q2, Q3, Q4, Q6 complete for the C configurations, Q5 and phase 3 not run). Cause found in
+  thread dumps: the dead-key set copies itself once per recorded key when one copy takes longer than 20 ms
+  (PlaqueDistinctState Roaring.record). Not fixed. The timed-out job 0.324 and an unrecorded job 0.325 (Q7 C2)
+  were left running on the server; nothing restarted. Open checks: sections 8 and 9 of that note.
+
 ## 5. Defects found in query shapes not run before
 
 Every result in section 4 and in the dated notes is valid: each Baleen-on run was checked against Baleen off.
@@ -110,16 +145,19 @@ can be run today, not what was measured.
 
 | Item | State |
 |---|---|
-| GROUP BY MAX/MIN next to another aggregate (`MAX(v), COUNT(*)`): the other aggregate sees filtered rows | Wrong result for the other aggregate; not fixed. Not a shape that was benchmarked |
-| Cross-table MIN can track a maximum (shared state created with `isMax = true`) | Results correct, filtering lost; cause read from code only |
+| GROUP BY MAX/MIN next to another aggregate (`MAX(v), COUNT(*)`): the other aggregate sees filtered rows | Fixed 2026-11-24 (no filter in that shape), **not committed** |
+| GROUP BY on two keys with MAX/MIN: the scalar filter ran inside the GROUP BY with one best value for all groups. Found 2026-11-24 by a 55-query shape survey; not a shape that was benchmarked | Fixed 2026-11-24, **not committed** |
+| Cross-table MIN can track a maximum (shared state created with `isMax = true`) | Fixed 2026-11-24, **not committed**; `MIN(b - a)` now drops 1.6 of 3.0 million probe rows |
+| GROUP BY row filter drops almost nothing with 1,000 groups (`GROUP BY p.k` on the test table) | Open, not investigated; results correct |
 | Cross-table bound: rounding in the last digit, bound taken over only some build partitions, Long extremes | Open from the review |
 | Double columns compared by bit pattern in the page filters (wrong skip on negatives) | Fixed, committed `c3cf0e088b` |
 | `MAX(a + b)`, `MAX(b - a)` bounds, GROUP BY string keys, null group keys, ghost rows after a skipped last leaf | Fixed 2026-11-23 evening, **not committed**, no 6-run benchmark, not reviewed |
 
-Details: `2026_11_23_PLAQUE_DOUBLE_PAGE_FILTER_FIX.md`, `2026_11_23_PLAQUE_WRONG_SKIP_FIXES.md`.
+Details: `2026_11_23_PLAQUE_DOUBLE_PAGE_FILTER_FIX.md`, `2026_11_23_PLAQUE_WRONG_SKIP_FIXES.md`,
+`2026_11_24_PLAQUE_WHEN_FILTERS_APPLY.md` (64-query shape survey: all 192 runs equal Baleen off on the final build).
 
-The 2026-11-23 fixes narrow GROUP BY page skipping: string group keys longer than 3 characters and group
-fields that are optional or undeclared no longer get it (the row filter still applies).
+Narrowing since 2026-11-23, row filters unaffected: no native page skipping on any string column (group key or
+MAX/MIN value; the user's decision of 2026-11-24), none for group fields that are optional or undeclared.
 
 ## 6. Roadmap
 
@@ -137,6 +175,39 @@ Order set by the user on 2026-11-21; full table in `2026_11_21_PLAQUE_LONG_TERM_
 Scope for now: no helper structure carried from the build side to the probe, no plan change. Every filter is
 built for native columnar and Iceberg and pushed as far down as it can go.
 
+**Helper structure, design only (2026-11-25).** The user asked for a design discussion of helper structures
+ahead of their place in the order. Result: `2026_11_25_PLAQUE_HELPER_STRUCTURE_HLD.md`, for review, nothing
+built or run. Decided by the user that day: a dead R row is one that is invalidated or saturated; the scan of S
+is sent dead keys, held in the same kind of set DISTINCT uses; every joined S row makes its key dead; keys that
+died unseen are found by a walk of the join's R rows every so many joined rows; baseline is Baleen off; scale
+is tested by shrinking the helper structure's memory at scale factor 10; the engine's default operator memory
+is not a reference. Later the same day the user settled the remaining design and test decisions; they are listed
+at the top of that note, with one item deferred (an analysis with a Bloom filter of live keys). Whether building
+it moves forward in the order above is not decided **(to confirm)**.
+
+The same day the user asked for the LLD, the implementation and a code review. State at the end of the day
+(`2026_11_25_PLAQUE_HELPER_STRUCTURE_PROGRESS.md`): built behind `compiler.plaque.helper` (default `off`), unit
+tested, reviewed by the code-reviewer; **not run on the server, not committed**. Next, after the user's sign-off:
+restart with the new code, plan and correctness checks, loading, then the four test rounds of the HLD.
+
+2026-11-26 (`2026_11_26_PLAQUE_HELPER_STRUCTURE_ROUND1.md`): the user agreed to the review's fixes except B8 and
+decided the open points (Bloom filter sized from R's keys; sorted list under the memory limit; two limits
+accepted). Fixes built, reviewed a second time, unit tested, installed; server restarted on the same storage.
+The helper attaches in all 24 plans checked (Q1 to Q6, native and Iceberg, steps J and C1). Iceberg `part` at
+scale factor 10 loaded as `baleen_ice.part`. **Round 1 started 00:59** (516 runs, output in
+`/scratch/asterixdb_eightynode/build_logs/helper_round1_2026_11_26/`) and **ended 04:16**: all 516 runs
+recorded, every measured run equals Baleen off. B (dead check at the join plus stop) is 5x to 11x faster than
+Baleen off on native Q1, Q2, Q4, Q6 and about 4x on Iceberg; the dead-key set (C1) and the sorted list (C2)
+add nothing on top of B in this round and are often slower; the Bloom filter alone (J) is slower than Baleen
+off on native; Q5 (never saturated) is slower in every configuration, 424 s with a walk every 1,000 joined rows.
+Tables, counters, what is explained and what is guessed: section 9 of the day note. The sorted list has its own
+limit since about 04:40 (`compiler.plaque.helper.maxlist`, built, tested, installed; server log
+`build_logs/asterix_helper2.log`). Still **not committed**. Open for the user: the proposed checks and design
+changes of section 9.5 and 9.6; rounds 2 to 4; scale factor 100 on Iceberg.
+
+Found that day: the `.gitignore` line `plaque/` also hides the source package `operators/plaque/`, so
+`PlaqueDistinctState.java`, `PlaqueDistinctRuntimeFactory.java` and two test classes have never been in git.
+
 Target benchmark queries: TPC-DS Q37/Q82, Q16/Q94/Q95, Q10/Q35/Q69, Q14 `cross_items`, Q7/Q15/Q26/Q27; TPC-H
 Q18; TPC-DS Q84; LDBC IC9/IC2; H2O q8. Most reach their full gain only with a helper structure or a plan change.
 
@@ -146,7 +217,8 @@ Waiting for the user:
   were kept
 - Left outer joins crossed on both sides by the row test: confirm
 - Where R1b, R1c, R1d (row test for cross-table, theta, GROUP BY) go in the order
-- Commit of the 2026-11-23 evening fixes
+- Commit of the 2026-11-23 evening and 2026-11-24 changes (one uncommitted change set, not reviewed, no 6-run benchmark)
+- Whether the one-line change in the storage cursor (rows emitted after a skipped last leaf) stays, given "no point trying to fix storage"
 
 ## 7. How the work is done
 
@@ -169,7 +241,11 @@ user), implementation and unit tests, experiment plan approved before running, b
 | Theory notes | `2026_11_21_PLAQUE_BALEEN_THEORY.pdf` (sections 16 to 18: plan changes, vestigiality, saturation) |
 | Benchmark-target report | `2026_11_21_PLAQUE_WHERE_BALEEN_WINS.pdf` |
 | Iceberg summary for the paper | `2026_11_23_PLAQUE_ICEBERG_EXPERIMENTS_SUMMARY.md` / `.pdf` |
-| Latest day notes | `2026_11_22_PLAQUE_R1A_PROGRESS.md`, the two `2026_11_23_*` fix notes |
+| Latest day notes | `2026_11_26_PLAQUE_HELPER_STRUCTURE_ROUND1.md` (review fixes, first server runs, round 1 results), `2026_11_25_PLAQUE_HELPER_STRUCTURE_PROGRESS.md` (day summary), `2026_11_25_PLAQUE_HELPER_STRUCTURE_HLD.md`, `2026_11_25_PLAQUE_HELPER_STRUCTURE_LLD.md`, `2026_11_24_PLAQUE_WHEN_FILTERS_APPLY.md`, the two `2026_11_23_*` fix notes |
+| Paper introduction, state and decisions | `2026_11_28_PLAQUE_PAPER_INTRODUCTION.md`: what each paragraph says, Figure 1, the 22 references, what the PLAQUE paper contains, the user's decisions, open points |
+| TPC-H predicate gap (the experiment behind the introduction's paragraph 3 and Figure 1) | `2026_11_28_PLAQUE_TPCH_PREDICATE_GAP_RERUN.md`; code and every CSV in `tpch_predicate_gap/` (`README.md` there has the rules and how to run); working copy with the data files in `/scratch/pratyoyd/baleen_gap`. This replaces the October zip mentioned in section 9.4 |
+| PLAQUE paper text | Chapter 4 of `Yiming_s_PhD_Thesis_final.pdf` at the top of the code tree |
+| Paper source (LaTeX) | Not in this repo. sensoria-2, `~/baleen-paper`: its own git repo, `paper.tex` plus `sections/`. Remote `origin` = Overleaf project `6b05ffe5e84a3d55368276af` (the main copy, co-authors edit there), remote `github` = `pratyoyd/baleen-paper` (private mirror, so the Claude website can read it). PVLDB Vol. 20 template; introduction drafted with Figure 1 and references as of 2026-11-28, other sections empty or in progress on Overleaf. Pull from Overleaf before editing; push to both remotes. Figures are copied in from results here, with the code commit named in the paper commit message. |
 | Summer milestones (M1 to M3, theta join, clustered layout) | undated `PLAQUE_*.md` files; older than the upstream merge |
 
 ## 9. Ideation half (written by the desktop Project, 2026-11-24)
