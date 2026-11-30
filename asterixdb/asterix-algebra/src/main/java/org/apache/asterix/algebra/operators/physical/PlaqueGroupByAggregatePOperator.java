@@ -32,16 +32,13 @@ public class PlaqueGroupByAggregatePOperator extends AggregatePOperator {
 
     private final String handle;
     private final boolean isMax;
-    private final boolean propagationEnabled;
-    private final int propagationInterval;
+    private final int memoryLimit;
     private final LogicalVariable groupKeyVar;
 
-    public PlaqueGroupByAggregatePOperator(String handle, boolean isMax, boolean propagationEnabled,
-            int propagationInterval, LogicalVariable groupKeyVar) {
+    public PlaqueGroupByAggregatePOperator(String handle, boolean isMax, int memoryLimit, LogicalVariable groupKeyVar) {
         this.handle = handle;
         this.isMax = isMax;
-        this.propagationEnabled = propagationEnabled;
-        this.propagationInterval = propagationInterval;
+        this.memoryLimit = memoryLimit;
         this.groupKeyVar = groupKeyVar;
     }
 
@@ -95,7 +92,7 @@ public class PlaqueGroupByAggregatePOperator extends AggregatePOperator {
                     (IAType) context.getTypeEnvironment(inputOp).getType(aggFun.getArguments().get(0).getValue());
 
             aggFactories[i] = new PlaqueGroupByAggregateEvaluatorFactory(scalarArgs, isMin, aggFun.getSourceLocation(),
-                    aggFieldType, handle, isMax, propagationEnabled, propagationInterval, groupKeyColumnIndex);
+                    aggFieldType, handle, isMax, memoryLimit, groupKeyColumnIndex);
         }
 
         AggregateRuntimeFactory runtime = new AggregateRuntimeFactory(aggFactories);

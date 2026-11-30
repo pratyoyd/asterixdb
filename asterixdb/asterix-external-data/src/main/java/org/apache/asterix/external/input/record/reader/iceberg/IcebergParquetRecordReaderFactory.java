@@ -151,11 +151,18 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
             List<FileScanTask> tasks = partitionWorkLoadsBasedOnSize.get(partition).getFileScanTasks();
             PlaqueIcebergScanFilter plaqueScanFilter =
                     PlaqueIcebergScanFilter.create(originalConfiguration, schemaAtSnapshot, context.getTaskContext());
-            IcebergFileRecordReader reader =
-                    new IcebergFileRecordReader(plaqueScanFilter == null ? tasks : plaqueScanFilter.ordered(tasks),
-                            projectedSchema, schemaAtSnapshot, fileIoDescriptor, deleteCache(),
-                            new HashMap<>(originalConfiguration), context.getTaskContext().getWarningCollector());
+            PlaqueIcebergGroupScanFilter plaqueGroupScanFilter = PlaqueIcebergGroupScanFilter
+                    .create(originalConfiguration, schemaAtSnapshot, context.getTaskContext());
+            if (plaqueScanFilter != null) {
+                tasks = plaqueScanFilter.ordered(tasks);
+            } else if (plaqueGroupScanFilter != null) {
+                tasks = plaqueGroupScanFilter.ordered(tasks);
+            }
+            IcebergFileRecordReader reader = new IcebergFileRecordReader(tasks, projectedSchema, schemaAtSnapshot,
+                    fileIoDescriptor, deleteCache(), new HashMap<>(originalConfiguration),
+                    context.getTaskContext().getWarningCollector());
             reader.setPlaqueScanFilter(plaqueScanFilter);
+            reader.setPlaqueGroupScanFilter(plaqueGroupScanFilter);
             reader.setPlaqueDistinctFilter(PlaqueIcebergDistinctScanFilter.create(originalConfiguration,
                     schemaAtSnapshot, context.getTaskContext()));
             reader.setPlaqueRowTest(

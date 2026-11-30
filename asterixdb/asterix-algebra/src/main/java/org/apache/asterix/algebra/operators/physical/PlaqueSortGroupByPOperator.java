@@ -49,17 +49,15 @@ public class PlaqueSortGroupByPOperator extends SortGroupByPOperator {
 
     private final String handle;
     private final boolean isMax;
-    private final boolean propagationEnabled;
-    private final int propagationInterval;
+    private final int memoryLimit;
     private final LogicalVariable groupKeyVar;
 
     public PlaqueSortGroupByPOperator(List<LogicalVariable> columnList, OrderColumn[] orderColumns, String handle,
-            boolean isMax, boolean propagationEnabled, int propagationInterval, LogicalVariable groupKeyVar) {
+            boolean isMax, int memoryLimit, LogicalVariable groupKeyVar) {
         super(columnList, orderColumns);
         this.handle = handle;
         this.isMax = isMax;
-        this.propagationEnabled = propagationEnabled;
-        this.propagationInterval = propagationInterval;
+        this.memoryLimit = memoryLimit;
         this.groupKeyVar = groupKeyVar;
     }
 
@@ -111,7 +109,7 @@ public class PlaqueSortGroupByPOperator extends SortGroupByPOperator {
                 }
                 IAType aggFieldType = (IAType) aggOpInputEnv.getType(aggFun.getArguments().get(0).getValue());
                 aff[i] = new PlaqueGroupByAggregateEvaluatorFactory(scalarArgs, isMin, aggFun.getSourceLocation(),
-                        aggFieldType, handle, isMax, propagationEnabled, propagationInterval, groupKeyColumnIndex);
+                        aggFieldType, handle, isMax, memoryLimit, groupKeyColumnIndex);
             } else {
                 aff[i] = expressionRuntimeProvider.createAggregateFunctionFactory(aggFun, aggOpInputEnv, inputSchemas,
                         context);

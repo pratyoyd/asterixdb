@@ -1191,6 +1191,10 @@ public class ExternalDataUtils {
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_IS_MAX,
                     String.valueOf(projectionInfo.isPlaqueScanIsMax()));
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FIELD, projectionInfo.getPlaqueScanField());
+            if (projectionInfo.getPlaqueScanGroupField() != null) {
+                properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_GROUP_FIELD,
+                        projectionInfo.getPlaqueScanGroupField());
+            }
         }
         if (projectionInfo.getPlaqueRowTestHandle() != null) {
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_HANDLE,
@@ -1199,6 +1203,10 @@ public class ExternalDataUtils {
                     String.valueOf(projectionInfo.isPlaqueRowTestIsMax()));
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_FIELD,
                     projectionInfo.getPlaqueRowTestField());
+            if (projectionInfo.getPlaqueRowTestGroupField() != null) {
+                properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_GROUP_FIELD,
+                        projectionInfo.getPlaqueRowTestGroupField());
+            }
         }
         if (projectionInfo.isPlaqueScanFlush()) {
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FLUSH, "true");

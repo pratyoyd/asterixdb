@@ -121,6 +121,7 @@ public class SqlppCompilationProvider implements ILangCompilationProvider {
                 CompilerProperties.COMPILER_PLAQUE_DISTINCT_FLUSH_KEY, CompilerProperties.COMPILER_PLAQUE_HELPER_KEY,
                 CompilerProperties.COMPILER_PLAQUE_HELPER_WALK_KEY,
                 CompilerProperties.COMPILER_PLAQUE_HELPER_MAXKEYS_KEY,
+                CompilerProperties.COMPILER_PLAQUE_GROUPBY_MEMORY_KEY,
                 CompilerProperties.COMPILER_PLAQUE_HELPER_MAXLIST_KEY,
                 CompilerProperties.COMPILER_PLAQUE_HELPER_BLOOMBITS_KEY,
                 CompilerProperties.COMPILER_QUERY_PLAN_CACHE_KEY, CompilerProperties.COMPILER_FRAMESIZE_KEY,

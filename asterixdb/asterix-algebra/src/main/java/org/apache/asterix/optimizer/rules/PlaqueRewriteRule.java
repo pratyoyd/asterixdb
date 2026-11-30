@@ -1079,8 +1079,8 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         }
 
         String handle = "plaque-groupby-" + context.newVar();
-        boolean propagationEnabled = physConf.getPlaquePropagation();
-        int propagationInterval = physConf.getPlaquePropagationInterval();
+        // GROUP BY bounds are not shared between nodes: each node sees a share of every group's rows
+        int memoryLimit = physConf.getPlaqueGroupByMemory();
 
         // Annotate the GROUP BY operator
         gByOp.getAnnotations().put("plaque-groupby-aggregate", true);
@@ -1088,12 +1088,9 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         gByOp.getAnnotations().put("plaque-isMax", isMax);
         gByOp.getAnnotations().put("plaque-filteredVar", filteredVar);
         gByOp.getAnnotations().put("plaque-groupKeyVar", groupKeyVar);
-        gByOp.getAnnotations().put("plaque-propagationEnabled", propagationEnabled);
-        gByOp.getAnnotations().put("plaque-propagationInterval", propagationInterval);
 
         // Set physical operator on the nested aggregate
-        nestedAgg.setPhysicalOperator(new PlaqueGroupByAggregatePOperator(handle, isMax, propagationEnabled,
-                propagationInterval, groupKeyVar));
+        nestedAgg.setPhysicalOperator(new PlaqueGroupByAggregatePOperator(handle, isMax, memoryLimit, groupKeyVar));
 
         // Find filter insertion point below the GROUP BY's input
         boolean pushThroughJoin = physConf.getPlaquePushThroughJoin();
@@ -1107,7 +1104,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             VariableUtilities.getLiveVariables(deepRef.getValue(), liveVars);
             if (liveVars.contains(groupKeyVar)) {
                 SelectOperator groupFilter =
-                        createPlaqueGroupFilter(gByOp, deepRef, filteredVar, groupKeyVar, isMax, handle);
+                        createPlaqueGroupFilter(gByOp, deepRef, filteredVar, groupKeyVar, isMax, handle, memoryLimit);
                 ILogicalOperator below = deepRef.getValue();
                 groupFilter.getInputs().add(new MutableObject<>(below));
                 deepRef.setValue(groupFilter);
@@ -1120,13 +1117,14 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
     }
 
     private SelectOperator createPlaqueGroupFilter(GroupByOperator gByOp, Mutable<ILogicalOperator> insertionRef,
-            LogicalVariable filteredVar, LogicalVariable groupKeyVar, boolean isMax, String handle) {
+            LogicalVariable filteredVar, LogicalVariable groupKeyVar, boolean isMax, String handle, int memoryLimit) {
         SelectOperator filter = new SelectOperator(new MutableObject<>(ConstantExpression.TRUE));
         filter.setSourceLocation(gByOp.getSourceLocation());
         filter.setExecutionMode(((AbstractLogicalOperator) insertionRef.getValue()).getExecutionMode());
         filter.getAnnotations().put("plaque-group-filter", true);
         filter.getAnnotations().put(PLAQUE_HANDLE, handle);
-        filter.setPhysicalOperator(new PlaqueGroupFilterPOperator(filteredVar, groupKeyVar, isMax, handle));
+        filter.setPhysicalOperator(
+                new PlaqueGroupFilterPOperator(filteredVar, groupKeyVar, isMax, handle, memoryLimit));
         return filter;
     }
 

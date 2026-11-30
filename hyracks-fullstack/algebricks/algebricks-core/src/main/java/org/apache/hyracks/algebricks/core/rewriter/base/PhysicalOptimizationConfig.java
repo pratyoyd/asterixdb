@@ -89,6 +89,7 @@ public class PhysicalOptimizationConfig {
     private static final String PLAQUE_HELPER = "PLAQUE_HELPER";
     private static final String PLAQUE_HELPER_WALK = "PLAQUE_HELPER_WALK";
     private static final String PLAQUE_HELPER_MAXKEYS = "PLAQUE_HELPER_MAXKEYS";
+    private static final String PLAQUE_GROUPBY_MEMORY = "PLAQUE_GROUPBY_MEMORY";
     private static final String PLAQUE_HELPER_MAXLIST = "PLAQUE_HELPER_MAXLIST";
     private static final String PLAQUE_HELPER_BLOOMBITS = "PLAQUE_HELPER_BLOOMBITS";
 
@@ -655,6 +656,14 @@ public class PhysicalOptimizationConfig {
 
     public void setPlaqueHelperMaxKeys(int v) {
         setInt(PLAQUE_HELPER_MAXKEYS, v);
+    }
+
+    public int getPlaqueGroupByMemory() {
+        return getInt(PLAQUE_GROUPBY_MEMORY, AlgebricksConfig.PLAQUE_GROUPBY_MEMORY_DEFAULT);
+    }
+
+    public void setPlaqueGroupByMemory(int v) {
+        setInt(PLAQUE_GROUPBY_MEMORY, v);
     }
 
     public int getPlaqueHelperMaxList() {

@@ -1,10 +1,14 @@
 package org.apache.asterix.runtime.operators.plaque;
 
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Logger;
 
 import org.apache.hyracks.api.job.JobId;
 
 public final class PlaqueThresholdRegistry {
+
+    private static final Logger LOGGER = Logger.getLogger(PlaqueThresholdRegistry.class.getName());
 
     public static final PlaqueThresholdRegistry INSTANCE = new PlaqueThresholdRegistry();
 
@@ -14,6 +18,7 @@ public final class PlaqueThresholdRegistry {
     private final ConcurrentHashMap<String, PlaqueDistinctState> distinctStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> openFilters = new ConcurrentHashMap<>();
     private final java.util.Set<String> retiredDistinctStates = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> retiredGroupStates = ConcurrentHashMap.newKeySet();
 
     private PlaqueThresholdRegistry() {
     }
@@ -41,9 +46,23 @@ public final class PlaqueThresholdRegistry {
         return buildSideStates.get(makeKey(jobId, handle));
     }
 
-    public PlaqueGroupThresholdState getOrCreateGroupState(JobId jobId, String handle, boolean isMax) {
+    /**
+     * The node's group-bound store of a query; {@code memoryLimit} 0 or less if the caller does not know it. Once the
+     * node's store of the query has been dropped, a caller that comes later (a group aggregated after the last row
+     * filter closed) gets a store that keeps nothing, so the dropped store is not created again and never freed.
+     */
+    public PlaqueGroupThresholdState getOrCreateGroupState(JobId jobId, String handle, boolean isMax,
+            long memoryLimit) {
         String key = makeKey(jobId, handle);
-        return groupStates.computeIfAbsent(key, k -> new PlaqueGroupThresholdState(isMax));
+        PlaqueGroupThresholdState state = groupStates.get(key);
+        if (state == null) {
+            if (retiredGroupStates.contains(key)) {
+                return PlaqueGroupThresholdState.discarding(isMax);
+            }
+            state = groupStates.computeIfAbsent(key, k -> new PlaqueGroupThresholdState(isMax));
+        }
+        state.setMemoryLimit(memoryLimit);
+        return state;
     }
 
     public PlaqueGroupThresholdState getGroupState(JobId jobId, String handle) {
@@ -52,8 +71,8 @@ public final class PlaqueThresholdRegistry {
 
     public void mergeGlobalGroup(JobId jobId, String handle, byte[] groupKey, int gLen, byte[] thresholdBytes, int tLen,
             boolean isMax) throws org.apache.hyracks.api.exceptions.HyracksDataException {
-        PlaqueGroupThresholdState state = getOrCreateGroupState(jobId, handle, isMax);
-        state.mergeGlobal(groupKey, 0, gLen, thresholdBytes, 0, tLen);
+        PlaqueGroupThresholdState state = getOrCreateGroupState(jobId, handle, isMax, 0);
+        state.update(groupKey, 0, gLen, thresholdBytes, 0, tLen);
     }
 
     /**
@@ -134,7 +153,15 @@ public final class PlaqueThresholdRegistry {
         distinctStates.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
         states.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
         buildSideStates.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
-        groupStates.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
+        for (Map.Entry<String, PlaqueGroupThresholdState> e : groupStates.entrySet()) {
+            if (e.getKey().startsWith(prefix) && groupStates.remove(e.getKey(), e.getValue())) {
+                if (retiredGroupStates.size() > 10000) {
+                    retiredGroupStates.clear();
+                }
+                retiredGroupStates.add(e.getKey());
+                LOGGER.warning("PLAQUE_GROUP_STORE_STATS [" + e.getKey() + "] " + e.getValue().statsLine());
+            }
+        }
     }
 
     public void mergeGlobal(JobId jobId, String handle, byte[] thresholdBytes, int len, boolean isMax)

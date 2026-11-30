@@ -269,6 +269,10 @@ public class CompilerProperties extends AbstractProperties {
                 INTEGER,
                 AlgebricksConfig.PLAQUE_HELPER_MAXKEYS_DEFAULT,
                 "PLAQUE helper structure: largest number of dead keys kept per node; 0 = no limit"),
+        COMPILER_PLAQUE_GROUPBY_MEMORY(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_GROUPBY_MEMORY_DEFAULT,
+                "PLAQUE GROUP BY MAX/MIN: memory limit in bytes of the group bounds of one query on one node"),
         COMPILER_PLAQUE_HELPER_MAXLIST(
                 INTEGER,
                 AlgebricksConfig.PLAQUE_HELPER_MAXLIST_DEFAULT,
@@ -405,6 +409,7 @@ public class CompilerProperties extends AbstractProperties {
     public static final String COMPILER_PLAQUE_HELPER_KEY = Option.COMPILER_PLAQUE_HELPER.ini();
     public static final String COMPILER_PLAQUE_HELPER_WALK_KEY = Option.COMPILER_PLAQUE_HELPER_WALK.ini();
     public static final String COMPILER_PLAQUE_HELPER_MAXKEYS_KEY = Option.COMPILER_PLAQUE_HELPER_MAXKEYS.ini();
+    public static final String COMPILER_PLAQUE_GROUPBY_MEMORY_KEY = Option.COMPILER_PLAQUE_GROUPBY_MEMORY.ini();
     public static final String COMPILER_PLAQUE_HELPER_MAXLIST_KEY = Option.COMPILER_PLAQUE_HELPER_MAXLIST.ini();
     public static final String COMPILER_PLAQUE_HELPER_BLOOMBITS_KEY = Option.COMPILER_PLAQUE_HELPER_BLOOMBITS.ini();
 

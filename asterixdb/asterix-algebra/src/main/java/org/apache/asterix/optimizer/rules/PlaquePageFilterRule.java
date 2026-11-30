@@ -284,6 +284,72 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
         return null;
     }
 
+    /**
+     * GROUP BY MAX/MIN: if the group key and the aggregated value are both top-level fields of the record of one scan,
+     * reached from root through row-by-row operators, both inputs of inner joins and the outer input of left outer
+     * joins, tells that scan to drop the rows whose value cannot beat the bound of their own group (with
+     * {@code rowFilter}), and, for an Iceberg scan, to skip files by key range. A row dropped there removes only its
+     * own results above, which carry its key and value; the inner input of a left outer join is excluded because a
+     * dropped row there would leave its outer row with a null key, a group of its own.
+     */
+    private boolean attachGroupScanTests(ILogicalOperator root, String handle, boolean isMax,
+            LogicalVariable filteredVar, LogicalVariable groupKeyVar, boolean rowFilter, boolean scanFlush) {
+        AssignOperator valueAssign = findAssignForGroupRowTest(root, filteredVar);
+        AssignOperator keyAssign = findAssignForGroupRowTest(root, groupKeyVar);
+        ScanField value = valueAssign == null ? null : scanFieldOf(valueAssign, filteredVar);
+        ScanField key = keyAssign == null ? null : scanFieldOf(keyAssign, groupKeyVar);
+        if (value == null || key == null || value.scan != key.scan) {
+            return false;
+        }
+        IProjectionFiltrationInfo info = value.scan.getProjectionFiltrationInfo();
+        if (info instanceof ColumnDatasetProjectionFiltrationInfo) {
+            if (!rowFilter) {
+                return false;
+            }
+            ((ColumnDatasetProjectionFiltrationInfo) info).setPlaqueGroupRowTest(handle, isMax, path(value.name),
+                    path(key.name));
+            ((ColumnDatasetProjectionFiltrationInfo) info).setPlaqueScanFlush(scanFlush);
+            return true;
+        }
+        if (info instanceof ExternalDatasetProjectionFiltrationInfo && value.byName && key.byName
+                && DatasetUtil.isIcebergTable(((DatasetDataSource) value.scan.getDataSource()).getDataset())) {
+            ExternalDatasetProjectionFiltrationInfo ext = (ExternalDatasetProjectionFiltrationInfo) info;
+            if (rowFilter) {
+                ext.setPlaqueScanRowTest(handle, isMax, value.name);
+                ext.setPlaqueRowTestGroupField(key.name);
+                ext.setPlaqueScanFlush(scanFlush);
+            }
+            ext.setPlaqueScanFilter(handle, isMax, value.name);
+            ext.setPlaqueScanGroupField(key.name);
+            return true;
+        }
+        return false;
+    }
+
+    private static ARecordType path(String field) {
+        return new ARecordType("plaque_row_test_path", new String[] { field }, new IAType[] { BuiltinType.ANY }, false);
+    }
+
+    /** As {@link #findAssignForRowTest}, but through the outer input only of a left outer join. */
+    private AssignOperator findAssignForGroupRowTest(ILogicalOperator op, LogicalVariable var) {
+        LogicalOperatorTag tag = op.getOperatorTag();
+        if (tag == LogicalOperatorTag.ASSIGN && ((AssignOperator) op).getVariables().contains(var)) {
+            return (AssignOperator) op;
+        }
+        if (!isRowWise(tag) && tag != LogicalOperatorTag.INNERJOIN && tag != LogicalOperatorTag.LEFTOUTERJOIN) {
+            return null;
+        }
+        List<Mutable<ILogicalOperator>> inputs =
+                tag == LogicalOperatorTag.LEFTOUTERJOIN ? op.getInputs().subList(0, 1) : op.getInputs();
+        for (Mutable<ILogicalOperator> input : inputs) {
+            AssignOperator found = findAssignForGroupRowTest(input.getValue(), var);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
     private boolean handleThetaJoin(Mutable<ILogicalOperator> opRef, IOptimizationContext context)
             throws AlgebricksException {
         AbstractLogicalOperator joinOp = (AbstractLogicalOperator) opRef.getValue();
@@ -415,10 +481,18 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             }
             root = root.getInputs().get(0).getValue();
         }
+        // The row test inside the scan (native and Iceberg) and the Iceberg file filter by key range
+        boolean scanTests = attachGroupScanTests(root, handle, isMax, filteredVar, groupKeyVar,
+                context.getPhysicalOptimizationConfig().getPlaqueRowFilter(),
+                context.getPhysicalOptimizationConfig().getPlaqueScanFlush());
+        if (scanTests) {
+            gByOp.getAnnotations().put("plaque-page-filter-set", true);
+        }
+
         ScanField aggField = findColumnScanField(root, filteredVar, false);
         ScanField groupField = findColumnScanField(root, groupKeyVar, false);
         if (aggField == null || groupField == null || aggField.scan != groupField.scan) {
-            return false;
+            return scanTests;
         }
         String aggFieldName = aggField.name;
         String groupFieldName = groupField.name;
@@ -430,7 +504,7 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
         if (!neverNullOrMissing(itemType, groupFieldName)) {
             System.out.println(
                     "PLAQUE_GROUPBY_PAGE_FILTER: not set, group field " + groupFieldName + " may be null or missing");
-            return false;
+            return scanTests;
         }
 
         ARecordType aggColumnPath = new ARecordType("plaque_groupby_agg_path", new String[] { aggFieldName },

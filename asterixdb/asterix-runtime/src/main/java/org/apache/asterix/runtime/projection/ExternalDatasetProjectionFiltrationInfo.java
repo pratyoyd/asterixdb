@@ -61,6 +61,9 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
     private String plaqueRowTestHandle;
     private boolean plaqueRowTestIsMax;
     private String plaqueRowTestField;
+    // GROUP BY MAX/MIN: the group key field of the row test and of the scan filter (nullable; null = scalar MAX/MIN)
+    private String plaqueRowTestGroupField;
+    private String plaqueScanGroupField;
     // the scan hands on what its row filter kept before each skip decision (compiler.plaque.scanflush)
     private boolean plaqueScanFlush;
 
@@ -109,6 +112,22 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
         plaqueRowTestField = field;
     }
 
+    public void setPlaqueRowTestGroupField(String groupField) {
+        plaqueRowTestGroupField = groupField;
+    }
+
+    public String getPlaqueRowTestGroupField() {
+        return plaqueRowTestGroupField;
+    }
+
+    public void setPlaqueScanGroupField(String groupField) {
+        plaqueScanGroupField = groupField;
+    }
+
+    public String getPlaqueScanGroupField() {
+        return plaqueScanGroupField;
+    }
+
     public void setPlaqueScanFlush(boolean scanFlush) {
         plaqueScanFlush = scanFlush;
     }
@@ -154,6 +173,8 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
         setPlaqueDistinctFilter(other.plaqueDistinctHandle, other.plaqueDistinctField, other.plaqueDistinctSet,
                 other.plaqueDistinctLevel, other.plaqueDistinctNotInMax);
         setPlaqueScanRowTest(other.plaqueRowTestHandle, other.plaqueRowTestIsMax, other.plaqueRowTestField);
+        plaqueRowTestGroupField = other.plaqueRowTestGroupField;
+        plaqueScanGroupField = other.plaqueScanGroupField;
         plaqueScanFlush = other.plaqueScanFlush;
     }
 
@@ -308,11 +329,14 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
     }
 
     private String plaqueRowTestString() {
-        return (plaqueRowTestIsMax ? "MAX(" : "MIN(") + plaqueRowTestField + "), " + plaqueRowTestHandle;
+        return (plaqueRowTestGroupField == null ? "" : "GROUP ") + (plaqueRowTestIsMax ? "MAX(" : "MIN(")
+                + plaqueRowTestField + (plaqueRowTestGroupField == null ? "" : " BY " + plaqueRowTestGroupField) + "), "
+                + plaqueRowTestHandle;
     }
 
     private String plaqueScanFilterString() {
-        return (plaqueScanIsMax ? "MAX(" : "MIN(") + plaqueScanField + "), " + plaqueScanHandle;
+        return (plaqueScanGroupField == null ? "" : "GROUP ") + (plaqueScanIsMax ? "MAX(" : "MIN(") + plaqueScanField
+                + (plaqueScanGroupField == null ? "" : " BY " + plaqueScanGroupField) + "), " + plaqueScanHandle;
     }
 
     protected static ILogicalExpression cloneExpression(ILogicalExpression expression) {

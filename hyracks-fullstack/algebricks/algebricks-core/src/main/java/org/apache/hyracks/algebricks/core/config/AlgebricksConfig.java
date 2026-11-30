@@ -84,6 +84,8 @@ public class AlgebricksConfig {
     public static final String PLAQUE_HELPER_DEFAULT = "off";
     public static final int PLAQUE_HELPER_WALK_DEFAULT = 1000;
     public static final int PLAQUE_HELPER_MAXKEYS_DEFAULT = 0;
+    // memory limit in bytes of one GROUP BY MAX/MIN group-bound store (one query, one node)
+    public static final int PLAQUE_GROUPBY_MEMORY_DEFAULT = 256 * 1024 * 1024;
     public static final int PLAQUE_HELPER_MAXLIST_DEFAULT = 4_000_000;
     public static final int PLAQUE_HELPER_BLOOMBITS_DEFAULT = 10;
 }

@@ -77,7 +77,8 @@ final class PlaqueIcebergScanFilter {
     static PlaqueIcebergScanFilter create(Map<String, String> configuration, Schema schema, IHyracksTaskContext ctx) {
         String handle = configuration.get(IcebergOptions.PLAQUE_SCAN_HANDLE);
         Types.NestedField f = supportedField(schema, configuration.get(IcebergOptions.PLAQUE_SCAN_FIELD));
-        if (handle == null || f == null) {
+        // a GROUP BY MAX/MIN filter is PlaqueIcebergGroupScanFilter
+        if (handle == null || f == null || configuration.get(IcebergOptions.PLAQUE_SCAN_GROUP_FIELD) != null) {
             return null;
         }
         boolean isMax = Boolean.parseBoolean(configuration.get(IcebergOptions.PLAQUE_SCAN_IS_MAX));

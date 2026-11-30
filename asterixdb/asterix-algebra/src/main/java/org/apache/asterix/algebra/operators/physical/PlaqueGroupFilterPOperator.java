@@ -29,19 +29,21 @@ public class PlaqueGroupFilterPOperator extends AbstractPhysicalOperator {
     private final LogicalVariable groupKeyVar;
     private final boolean isMax;
     private final String handle;
+    private final int memoryLimit;
     private final boolean requiresPartitioning;
 
     public PlaqueGroupFilterPOperator(LogicalVariable filteredVar, LogicalVariable groupKeyVar, boolean isMax,
-            String handle) {
-        this(filteredVar, groupKeyVar, isMax, handle, false);
+            String handle, int memoryLimit) {
+        this(filteredVar, groupKeyVar, isMax, handle, memoryLimit, false);
     }
 
     public PlaqueGroupFilterPOperator(LogicalVariable filteredVar, LogicalVariable groupKeyVar, boolean isMax,
-            String handle, boolean requiresPartitioning) {
+            String handle, int memoryLimit, boolean requiresPartitioning) {
         this.filteredVar = filteredVar;
         this.groupKeyVar = groupKeyVar;
         this.isMax = isMax;
         this.handle = handle;
+        this.memoryLimit = memoryLimit;
         this.requiresPartitioning = requiresPartitioning;
     }
 
@@ -92,7 +94,7 @@ public class PlaqueGroupFilterPOperator extends AbstractPhysicalOperator {
             return;
         }
         PlaqueGroupFilterRuntimeFactory runtime =
-                new PlaqueGroupFilterRuntimeFactory(groupColumnIdx, aggColumnIdx, isMax, handle);
+                new PlaqueGroupFilterRuntimeFactory(groupColumnIdx, aggColumnIdx, isMax, handle, memoryLimit);
         RecordDescriptor recDesc = JobGenHelper.mkRecordDescriptor(context.getTypeEnvironment(op), opSchema, context);
         builder.contributeMicroOperator(op, runtime, recDesc);
         ILogicalOperator src = op.getInputs().get(0).getValue();

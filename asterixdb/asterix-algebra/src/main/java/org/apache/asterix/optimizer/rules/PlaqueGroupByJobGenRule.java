@@ -55,11 +55,10 @@ public class PlaqueGroupByJobGenRule implements IAlgebraicRewriteRule {
             return false;
         }
 
-        boolean propagationEnabled = context.getPhysicalOptimizationConfig().getPlaquePropagation();
-        int propagationInterval = context.getPhysicalOptimizationConfig().getPlaquePropagationInterval();
+        int memoryLimit = context.getPhysicalOptimizationConfig().getPlaqueGroupByMemory();
 
         op.setPhysicalOperator(new PlaqueSortGroupByPOperator(gby.getGroupByVarList(), sortGby.getSortColumns(), handle,
-                isMax, propagationEnabled, propagationInterval, groupKeyVar));
+                isMax, memoryLimit, groupKeyVar));
 
         return true;
     }

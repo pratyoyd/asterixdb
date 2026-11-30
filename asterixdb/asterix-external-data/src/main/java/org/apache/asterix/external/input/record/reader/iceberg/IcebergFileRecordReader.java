@@ -103,6 +103,7 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     private final IWarningCollector warningCollector;
     // PLAQUE runtime data skipping; null when the query has none for this scan
     private PlaqueIcebergScanFilter plaqueScanFilter;
+    private PlaqueIcebergGroupScanFilter plaqueGroupScanFilter;
     private PlaqueIcebergDistinctScanFilter plaqueDistinctFilter;
     private PlaqueIcebergRowTest plaqueRowTest;
     private int plaqueFilesSkipped;
@@ -175,6 +176,10 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         if (warningCollector != null && warningCollector.shouldWarn()) {
             warningCollector.warn(Warning.of(null, ErrorCode.ICEBERG_VARIANT_PROJECTION_NOT_PUSHED));
         }
+    }
+
+    void setPlaqueGroupScanFilter(PlaqueIcebergGroupScanFilter plaqueGroupScanFilter) {
+        this.plaqueGroupScanFilter = plaqueGroupScanFilter;
     }
 
     void setPlaqueScanFilter(PlaqueIcebergScanFilter plaqueScanFilter) {
@@ -322,7 +327,7 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         if (plaqueRowTest != null) {
             plaqueRowTest.report(fileScanTasks.size());
         }
-        if (plaqueScanFilter != null || plaqueDistinctFilter != null) {
+        if (plaqueScanFilter != null || plaqueDistinctFilter != null || plaqueGroupScanFilter != null) {
             LOGGER.info(
                     "plaque iceberg scan: {} tasks, {} skipped by file bound, {} read with a row-group filter, "
                             + "{} left while open, {} rows dropped by dictionary entry",
@@ -379,6 +384,23 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
                 }
                 plaqueFilesFiltered++;
                 plaqueFilter = plaqueScanFilter.rowGroupFilter(threshold);
+            }
+        }
+        if (plaqueGroupScanFilter != null) {
+            Number bound = plaqueGroupScanFilter.valueBound(task);
+            Number weakest = bound == null ? null : plaqueGroupScanFilter.weakest(task);
+            boolean skip = weakest != null && plaqueGroupScanFilter.cannotBeat(bound, weakest);
+            LOGGER.info("plaque iceberg group task {} of {}: weakest bound of its key range {}, file bound {}, {}",
+                    nextTaskIndex, fileScanTasks.size(), weakest, bound,
+                    skip ? "skipped" : weakest != null ? "read with a row-group filter" : "read in full");
+            if (weakest != null) {
+                if (skip) {
+                    plaqueFilesSkipped++;
+                    recordsIterator = null;
+                    return;
+                }
+                plaqueFilesFiltered++;
+                plaqueFilter = plaqueGroupScanFilter.rowGroupFilter(weakest);
             }
         }
         if (plaqueDistinctFilter != null) {

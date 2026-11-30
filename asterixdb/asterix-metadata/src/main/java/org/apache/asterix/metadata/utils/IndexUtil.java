@@ -377,13 +377,18 @@ public class IndexUtil {
         // (level 2 and up, BIGINT). The leaf skip needs a row filter on the scan: without one the rows of a leaf that
         // was not read come out as empty records.
         List<org.apache.asterix.column.filter.iterable.evaluator.IPlaqueRowTest> plaqueRowTests = new ArrayList<>();
-        if (columnInfo.getPlaqueRowTestPath() != null) {
+        if (columnInfo.getPlaqueRowTestGroupPath() != null) {
+            // GROUP BY MAX/MIN: a row that cannot beat the bound of its own group
+            plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueGroupRowTest(
+                    columnInfo.getPlaqueRowTestHandle(), columnInfo.isPlaqueRowTestIsMax(),
+                    columnInfo.getPlaqueRowTestPath(), columnInfo.getPlaqueRowTestGroupPath()));
+        } else if (columnInfo.getPlaqueRowTestPath() != null) {
             plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueMinMaxRowTest(
                     columnInfo.getPlaqueRowTestHandle(), columnInfo.isPlaqueRowTestIsMax(),
                     columnInfo.getPlaqueRowTestPath(), false));
-        } else if (columnInfo.getPlaqueHandle() != null && !columnInfo.isPlaqueGroupBy()
-                && columnInfo.getPlaqueCrossExprBuildHandle() == null) {
-            // page skip without a row test: a row filter that keeps every row, so skipped leaves give no empty records
+        } else if (columnInfo.getPlaqueHandle() != null && columnInfo.getPlaqueCrossExprBuildHandle() == null) {
+            // page skip without a row test (MAX/MIN, GROUP BY MAX/MIN): a row filter that keeps every row, so skipped
+            // leaves give no empty records
             plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueMinMaxRowTest(
                     columnInfo.getPlaqueHandle(), columnInfo.isPlaqueIsMax(), columnInfo.getPlaqueColumnPath(), true));
         }

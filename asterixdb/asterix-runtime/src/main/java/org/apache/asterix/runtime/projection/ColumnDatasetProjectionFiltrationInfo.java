@@ -59,6 +59,8 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
 
     // PLAQUE MAX/MIN row test inside the scan: the column (nullable); handle and direction are kept by the base class
     private ARecordType plaqueRowTestPath;
+    // GROUP BY MAX/MIN row test: the group key column (nullable; null = scalar MAX/MIN)
+    private ARecordType plaqueRowTestGroupPath;
 
     public ColumnDatasetProjectionFiltrationInfo(ARecordType recordRequestedType, ARecordType metaProjectedType,
             Map<String, FunctionCallInformation> sourceInformationMap, Map<ILogicalExpression, ARecordType> filterPaths,
@@ -88,6 +90,10 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
         plaqueDistinctColumnIsBigint = other.plaqueDistinctColumnIsBigint;
         if (other.plaqueRowTestPath != null) {
             setPlaqueRowTest(other.getPlaqueRowTestHandle(), other.isPlaqueRowTestIsMax(), other.plaqueRowTestPath);
+        }
+        if (other.plaqueRowTestGroupPath != null) {
+            setPlaqueGroupRowTest(other.getPlaqueRowTestHandle(), other.isPlaqueRowTestIsMax(), other.plaqueRowTestPath,
+                    other.plaqueRowTestGroupPath);
         }
         setPlaqueScanFlush(other.isPlaqueScanFlush());
     }
@@ -244,12 +250,25 @@ public class ColumnDatasetProjectionFiltrationInfo extends ExternalDatasetProjec
         plaqueRowTestPath = columnPath;
     }
 
+    /** GROUP BY MAX/MIN: drop a row whose value cannot beat the bound of its own group. */
+    public void setPlaqueGroupRowTest(String handle, boolean isMax, ARecordType valuePath, ARecordType groupPath) {
+        setPlaqueRowTest(handle, isMax, valuePath);
+        setPlaqueRowTestGroupField(groupPath.getFieldNames()[0]);
+        plaqueRowTestGroupPath = groupPath;
+    }
+
     public ARecordType getPlaqueRowTestPath() {
         return plaqueRowTestPath;
     }
 
+    public ARecordType getPlaqueRowTestGroupPath() {
+        return plaqueRowTestGroupPath;
+    }
+
     private String plaqueRowTestString() {
-        return (isPlaqueRowTestIsMax() ? "MAX(" : "MIN(") + getPlaqueRowTestField() + "), " + getPlaqueRowTestHandle();
+        String by = plaqueRowTestGroupPath == null ? "" : " BY " + getPlaqueRowTestGroupField();
+        return (plaqueRowTestGroupPath == null ? "" : "GROUP ") + (isPlaqueRowTestIsMax() ? "MAX(" : "MIN(")
+                + getPlaqueRowTestField() + by + "), " + getPlaqueRowTestHandle();
     }
 
     public boolean isPlaqueDistinctColumnBigint() {

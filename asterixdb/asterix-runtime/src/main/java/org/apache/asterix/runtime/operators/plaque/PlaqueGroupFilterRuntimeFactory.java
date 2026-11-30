@@ -27,17 +27,21 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
     private final int aggColumnIdx;
     private final boolean isMax;
     private final String handle;
+    private final int memoryLimit;
 
-    public PlaqueGroupFilterRuntimeFactory(int groupColumnIdx, int aggColumnIdx, boolean isMax, String handle) {
+    public PlaqueGroupFilterRuntimeFactory(int groupColumnIdx, int aggColumnIdx, boolean isMax, String handle,
+            int memoryLimit) {
         this.groupColumnIdx = groupColumnIdx;
         this.aggColumnIdx = aggColumnIdx;
         this.isMax = isMax;
         this.handle = handle;
+        this.memoryLimit = memoryLimit;
     }
 
     @Override
     public IPushRuntime[] createPushRuntime(IHyracksTaskContext ctx) throws HyracksDataException {
-        return new IPushRuntime[] { new PlaqueGroupFilterRuntime(ctx, groupColumnIdx, aggColumnIdx, isMax, handle) };
+        return new IPushRuntime[] {
+                new PlaqueGroupFilterRuntime(ctx, groupColumnIdx, aggColumnIdx, isMax, handle, memoryLimit) };
     }
 
     @Override
@@ -55,6 +59,7 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
         private final int aggColumnIdx;
         private final boolean isMax;
         private final String handle;
+        private final int memoryLimit;
         private PlaqueGroupThresholdState groupThresholdState;
         private IBinaryComparator threadLocalComparator;
         private JobId jobId;
@@ -63,21 +68,29 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
         private long passedTuples;
         private long nullPassedTuples;
         private long thresholdUninitializedTuples;
+        private long passedNoBoundTuples;
+        private boolean opened;
 
         private PlaqueGroupFilterRuntime(IHyracksTaskContext ctx, int groupColumnIdx, int aggColumnIdx, boolean isMax,
-                String handle) {
+                String handle, int memoryLimit) {
             this.ctx = ctx;
             this.groupColumnIdx = groupColumnIdx;
             this.aggColumnIdx = aggColumnIdx;
             this.isMax = isMax;
             this.handle = handle;
+            this.memoryLimit = memoryLimit;
         }
 
         @Override
         public void open() throws HyracksDataException {
             initAccessAppendRef(ctx);
             jobId = ctx.getJobletContext().getJobId();
-            groupThresholdState = PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(jobId, handle, isMax);
+            // the node's state is dropped when its last filter closes, not when the first one does; counted before the
+            // store is looked up, so that a concurrent last close cannot drop it in between
+            PlaqueThresholdRegistry.INSTANCE.openFilter(jobId);
+            opened = true;
+            groupThresholdState =
+                    PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(jobId, handle, isMax, memoryLimit);
             threadLocalComparator =
                     new AGenericAscBinaryComparatorFactory(BuiltinType.ANY, BuiltinType.ANY).createBinaryComparator();
             super.open();
@@ -101,8 +114,8 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
                 int aStart = tRef.getFieldStart(aggColumnIdx);
                 int aLen = tRef.getFieldLength(aggColumnIdx);
 
-                // A null or missing group key is a group of its own in SQL++; it is tested against the best
-                // value of that group like any other key
+                // A null or missing group key is a group of its own in SQL++; the store keeps no bound for it, so
+                // its rows pass
                 if (gLen <= 0) {
                     nullPassedTuples++;
                     passedTuples++;
@@ -128,11 +141,15 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
                     thresholdUninitializedTuples++;
                 }
 
-                if (groupThresholdState.passes(gData, gStart, gLen, aData, aStart, aLen, threadLocalComparator)) {
+                int r = groupThresholdState.test(gData, gStart, gLen, aData, aStart, aLen, threadLocalComparator);
+                if (r == PlaqueGroupThresholdState.DROP) {
+                    filteredTuples++;
+                } else {
+                    if (r == PlaqueGroupThresholdState.PASS_NO_BOUND) {
+                        passedNoBoundTuples++;
+                    }
                     passedTuples++;
                     appendTupleToFrame(t);
-                } else {
-                    filteredTuples++;
                 }
             }
         }
@@ -142,14 +159,17 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
             LOGGER.warning(String.format(
                     "PLAQUE_GROUP_FILTER_STATS [job=%s, handle=%s, partition=%s] "
                             + "total=%d, passed=%d, filtered=%d, nullPassed=%d, "
-                            + "thresholdUninitTuples=%d, initialized=%b, filterRate=%.4f%%",
+                            + "passedNoBound=%d, thresholdUninitTuples=%d, initialized=%b, form=%s, filterRate=%.4f%%",
                     jobId, handle, ctx.getTaskAttemptId(), totalTuples, passedTuples, filteredTuples, nullPassedTuples,
-                    thresholdUninitializedTuples, groupThresholdState.isInitialized(),
-                    totalTuples > 0 ? (100.0 * filteredTuples / totalTuples) : 0.0));
+                    passedNoBoundTuples, thresholdUninitializedTuples, groupThresholdState.isInitialized(),
+                    groupThresholdState.form(), totalTuples > 0 ? (100.0 * filteredTuples / totalTuples) : 0.0));
             try {
                 super.close();
             } finally {
-                PlaqueThresholdRegistry.INSTANCE.removeJob(jobId);
+                if (opened) {
+                    opened = false;
+                    PlaqueThresholdRegistry.INSTANCE.releaseFilter(jobId);
+                }
             }
         }
 

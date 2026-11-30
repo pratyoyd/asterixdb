@@ -208,6 +208,8 @@ public class OptimizationConfUtil {
                 AlgebricksConfig.PLAQUE_HELPER_WALK_DEFAULT));
         physOptConf.setPlaqueHelperMaxKeys(getInt(querySpecificConfig,
                 CompilerProperties.COMPILER_PLAQUE_HELPER_MAXKEYS_KEY, AlgebricksConfig.PLAQUE_HELPER_MAXKEYS_DEFAULT));
+        physOptConf.setPlaqueGroupByMemory(getInt(querySpecificConfig,
+                CompilerProperties.COMPILER_PLAQUE_GROUPBY_MEMORY_KEY, AlgebricksConfig.PLAQUE_GROUPBY_MEMORY_DEFAULT));
         physOptConf.setPlaqueHelperMaxList(getInt(querySpecificConfig,
                 CompilerProperties.COMPILER_PLAQUE_HELPER_MAXLIST_KEY, AlgebricksConfig.PLAQUE_HELPER_MAXLIST_DEFAULT));
         physOptConf.setPlaqueHelperBloomBits(

@@ -51,11 +51,18 @@ public class PlaquePageFilterDoubleOrderTest {
             new ARecordType("g", new String[] { "k" }, new IAType[] { BuiltinType.ANY }, false);
     private static final String HANDLE = "h";
     private static final String BUILD_HANDLE = "b";
-    private static final JobId JOB = new JobId(987654325L);
+    // a dropped group store is not created again for the same job, so every fresh start takes a new job id
+    private static long jobNumber = 987654325L;
+    private static JobId JOB = new JobId(jobNumber);
 
     @After
     public void cleanUp() {
+        nextJob();
+    }
+
+    private static void nextJob() {
         PlaqueThresholdRegistry.INSTANCE.removeJob(JOB);
+        JOB = new JobId(++jobNumber);
     }
 
     @Test
@@ -110,8 +117,8 @@ public class PlaquePageFilterDoubleOrderTest {
         Mockito.when(provider.createRangeFilterValueAccessor(AGG, false)).thenReturn(leafMax);
         IColumnFilterEvaluator leaf =
                 new PlaqueGroupByColumnFilterEvaluatorFactory(HANDLE, true, AGG, GROUP).create(provider);
-        PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, true).update(bigint(4), 0, 9, dbl(-5.0), 0,
-                9);
+        PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, true, 0).update(bigint(4), 0, 9, dbl(-5.0),
+                0, 9);
         groupMin.setNormalizedValue(4);
         groupMax.setNormalizedValue(4);
 
@@ -152,7 +159,7 @@ public class PlaquePageFilterDoubleOrderTest {
         leafMax.setNormalizedValue(-6);
         Assert.assertFalse("-6 is not above -5.5", above.evaluate());
 
-        PlaqueThresholdRegistry.INSTANCE.removeJob(JOB);
+        nextJob();
         ColumnRangeFilterValueAccessor leafMin = new ColumnRangeFilterValueAccessor(3, ATypeTag.BIGINT, true);
         // bound = 3.5 + 2 = 5.5
         IColumnFilterEvaluator below = cross(leafMin, FilterDirection.LESS, 3.5, 2.0);
@@ -171,11 +178,62 @@ public class PlaquePageFilterDoubleOrderTest {
         Assert.assertTrue("-1 beats -5", evaluate(max, leafMax, -1.0));
         Assert.assertTrue(evaluate(max, leafMax, -9.0));
 
-        PlaqueThresholdRegistry.INSTANCE.removeJob(JOB);
+        nextJob();
         ColumnRangeFilterValueAccessor leafMin = new ColumnRangeFilterValueAccessor(3, ATypeTag.FLOAT, true);
         IColumnFilterEvaluator min = scalar(leafMin, false);
         best(false, flt(10.0f));
         Assert.assertTrue("5 beats 10", evaluate(min, leafMin, 5.0));
+    }
+
+    /** A leaf of many groups is skipped when its best value cannot beat the weakest bound of its key range. */
+    @Test
+    public void groupBySkipsALeafOfManyGroupsBelowTheWeakestBoundOfItsRange() throws Exception {
+        ColumnRangeFilterValueAccessor groupMin = new ColumnRangeFilterValueAccessor(1, ATypeTag.BIGINT, true);
+        ColumnRangeFilterValueAccessor groupMax = new ColumnRangeFilterValueAccessor(1, ATypeTag.BIGINT, false);
+        ColumnRangeFilterValueAccessor leafMax = new ColumnRangeFilterValueAccessor(3, ATypeTag.DOUBLE, false);
+        FilterAccessorProvider provider = provider();
+        Mockito.when(provider.createRangeFilterValueAccessor(GROUP, true)).thenReturn(groupMin);
+        Mockito.when(provider.createRangeFilterValueAccessor(GROUP, false)).thenReturn(groupMax);
+        Mockito.when(provider.createRangeFilterValueAccessor(AGG, false)).thenReturn(leafMax);
+        IColumnFilterEvaluator leaf =
+                new PlaqueGroupByColumnFilterEvaluatorFactory(HANDLE, true, AGG, GROUP).create(provider);
+        org.apache.asterix.runtime.operators.plaque.PlaqueGroupThresholdState store =
+                PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, true, 0);
+        for (int k = 1; k <= 100; k++) {
+            if (k != 70) {
+                store.update(bigint(k), 0, 9, dbl(k == 30 ? 500.0 : 1200.0), 0, 9);
+            }
+        }
+        groupMin.setNormalizedValue(10);
+        groupMax.setNormalizedValue(50);
+        Assert.assertFalse("400 cannot beat any bound of 10..50 (weakest 500)", evaluate(leaf, leafMax, 400.0));
+        Assert.assertTrue("600 may beat group 30's bound of 500", evaluate(leaf, leafMax, 600.0));
+        groupMin.setNormalizedValue(60);
+        groupMax.setNormalizedValue(80);
+        Assert.assertTrue("group 70 has no bound yet", evaluate(leaf, leafMax, 1.0));
+        groupMin.setNormalizedValue(31);
+        groupMax.setNormalizedValue(60);
+        Assert.assertFalse("1000 cannot beat 1200", evaluate(leaf, leafMax, 1000.0));
+    }
+
+    /** Slots are reached by number: a leaf of a column of another kind of value is never looked up in them. */
+    @Test
+    public void groupByKeepsALeafWhenTheGroupColumnIsNotOfTheKeysKind() throws Exception {
+        ColumnRangeFilterValueAccessor groupMin = new ColumnRangeFilterValueAccessor(1, ATypeTag.DOUBLE, true);
+        ColumnRangeFilterValueAccessor groupMax = new ColumnRangeFilterValueAccessor(1, ATypeTag.DOUBLE, false);
+        ColumnRangeFilterValueAccessor leafMax = new ColumnRangeFilterValueAccessor(3, ATypeTag.DOUBLE, false);
+        FilterAccessorProvider provider = provider();
+        Mockito.when(provider.createRangeFilterValueAccessor(GROUP, true)).thenReturn(groupMin);
+        Mockito.when(provider.createRangeFilterValueAccessor(GROUP, false)).thenReturn(groupMax);
+        Mockito.when(provider.createRangeFilterValueAccessor(AGG, false)).thenReturn(leafMax);
+        IColumnFilterEvaluator leaf =
+                new PlaqueGroupByColumnFilterEvaluatorFactory(HANDLE, true, AGG, GROUP).create(provider);
+        PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, true, 0).update(bigint(4), 0, 9, dbl(50.0),
+                0, 9);
+        // the stored form 4 of the double column is not the group with BIGINT key 4
+        groupMin.setNormalizedValue(4);
+        groupMax.setNormalizedValue(4);
+        Assert.assertTrue(evaluate(leaf, leafMax, 1.0));
     }
 
     @Test
@@ -192,11 +250,11 @@ public class PlaquePageFilterDoubleOrderTest {
         ColumnRangeFilterValueAccessor floatMax = new ColumnRangeFilterValueAccessor(3, ATypeTag.FLOAT, false);
         Assert.assertTrue("-1 beats -5", evaluate(group(floatMax, true, flt(-5.0f)), floatMax, -1.0));
 
-        PlaqueThresholdRegistry.INSTANCE.removeJob(JOB);
+        nextJob();
         ColumnRangeFilterValueAccessor floatMin = new ColumnRangeFilterValueAccessor(3, ATypeTag.FLOAT, true);
         Assert.assertTrue("5 beats 10", evaluate(group(floatMin, false, flt(10.0f)), floatMin, 5.0));
 
-        PlaqueThresholdRegistry.INSTANCE.removeJob(JOB);
+        nextJob();
         ColumnRangeFilterValueAccessor datetimeMin = new ColumnRangeFilterValueAccessor(3, ATypeTag.DATETIME, true);
         IColumnFilterEvaluator leaf = group(datetimeMin, false,
                 ByteBuffer.allocate(9).put(ATypeTag.SERIALIZED_DATETIME_TYPE_TAG).putLong(1000).array());
@@ -236,7 +294,7 @@ public class PlaquePageFilterDoubleOrderTest {
         Mockito.when(provider.createRangeFilterValueAccessor(AGG, !isMax)).thenReturn(agg);
         IColumnFilterEvaluator leaf =
                 new PlaqueGroupByColumnFilterEvaluatorFactory(HANDLE, isMax, AGG, GROUP).create(provider);
-        PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, isMax).update(bigint(4), 0, 9, best, 0,
+        PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, isMax, 0).update(bigint(4), 0, 9, best, 0,
                 best.length);
         groupMin.setNormalizedValue(4);
         groupMax.setNormalizedValue(4);

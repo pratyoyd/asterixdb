@@ -70,7 +70,7 @@ public class PlaqueGroupByColumnFilterEvaluatorFactory implements IColumnRangeFi
         org.apache.hyracks.api.context.IHyracksTaskContext ctx = filterAccessorProvider.getTaskContext();
         if (ctx != null) {
             JobId jobId = ctx.getJobletContext().getJobId();
-            state = PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(jobId, handle, isMax);
+            state = PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(jobId, handle, isMax, 0);
         }
 
         return new PlaqueGroupByColumnFilterEvaluator(groupMinAccessor, groupMaxAccessor, aggAccessor, state, handle,
@@ -92,11 +92,6 @@ public class PlaqueGroupByColumnFilterEvaluatorFactory implements IColumnRangeFi
         private final String handle;
         private final boolean isMax;
 
-        private long pagesEvaluated;
-        private long pagesSkipped;
-        private long singleGroupPages;
-        private long mixedGroupPages;
-
         PlaqueGroupByColumnFilterEvaluator(IColumnRangeFilterValueAccessor groupMinAccessor,
                 IColumnRangeFilterValueAccessor groupMaxAccessor, IColumnRangeFilterValueAccessor aggAccessor,
                 PlaqueGroupThresholdState state, String handle, boolean isMax) {
@@ -110,27 +105,35 @@ public class PlaqueGroupByColumnFilterEvaluatorFactory implements IColumnRangeFi
 
         @Override
         public boolean evaluate() throws HyracksDataException {
-            pagesEvaluated++;
-
-            if (state == null || !state.isInitialized()) {
-                return true; // no thresholds yet
+            if (state == null) {
+                return true;
             }
-
             long groupMin = groupMinAccessor.getNormalizedValue();
             long groupMax = groupMaxAccessor.getNormalizedValue();
+            boolean pass = keep(groupMin, groupMax);
+            state.countPage(groupMin != groupMax, !pass);
+            return pass;
+        }
 
-            if (groupMin != groupMax) {
-                mixedGroupPages++;
-                return true; // mixed-group page, can't skip
+        /**
+         * Whether a leaf whose group keys lie between the stored forms {@code lo} and {@code hi} must be read. It may
+         * be skipped when every group in that key range has a bound and the leaf's best value cannot beat the weakest
+         * of them: no row of the leaf can then change its own group's MAX / MIN. For a leaf of one group this is that
+         * group's bound. Over a range of keys only the slot form of the store can answer (it orders whole-number
+         * keys); the table form answers for a leaf of one group only.
+         */
+        private boolean keep(long lo, long hi) {
+            // the store's keys must have the stored form of this column's min/max to be looked up by it
+            ATypeTag keyType = state.getPageFilterKeyType();
+            if (keyType == null || !PlaqueZoneMapOrder.sameStoredForm(keyType, groupMinAccessor.getTypeTag())) {
+                return true;
             }
-
-            // Single-group page — all tuples belong to one group
-            singleGroupPages++;
-
-            // Look up this group's normalized threshold
-            Long normalizedThreshold = state.getNormalizedThreshold(groupMin);
+            Long normalizedThreshold = state.weakestInRange(lo, hi);
+            if (normalizedThreshold == null && lo == hi) {
+                normalizedThreshold = state.getNormalizedThreshold(lo);
+            }
             if (normalizedThreshold == null) {
-                return true; // unseen group or poisoned key
+                return true; // a group without a bound, a key outside the store, or a poisoned key
             }
 
             ATypeTag bestType = state.getPageFilterAggType();
@@ -139,20 +142,8 @@ public class PlaqueGroupByColumnFilterEvaluatorFactory implements IColumnRangeFi
             }
 
             long pageAggValue = aggAccessor.getNormalizedValue();
-
-            boolean pass;
             int cmp = PlaqueZoneMapOrder.compare(aggAccessor.getTypeTag(), pageAggValue, normalizedThreshold);
-            if (isMax) {
-                pass = cmp >= 0;
-            } else {
-                pass = cmp <= 0;
-            }
-
-            if (!pass) {
-                pagesSkipped++;
-            }
-
-            return pass;
+            return isMax ? cmp >= 0 : cmp <= 0;
         }
     }
 }

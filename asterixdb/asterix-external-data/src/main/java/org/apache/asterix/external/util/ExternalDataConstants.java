@@ -453,6 +453,9 @@ public class ExternalDataConstants {
         public static final String PLAQUE_ROW_TEST_HANDLE = "plaqueRowTestHandle";
         public static final String PLAQUE_ROW_TEST_IS_MAX = "plaqueRowTestIsMax";
         public static final String PLAQUE_ROW_TEST_FIELD = "plaqueRowTestField";
+        // PLAQUE GROUP BY MAX/MIN: the group key column of the row test and of the scan filter (absent: scalar)
+        public static final String PLAQUE_ROW_TEST_GROUP_FIELD = "plaqueRowTestGroupField";
+        public static final String PLAQUE_SCAN_GROUP_FIELD = "plaqueScanGroupField";
         // PLAQUE scan flush: the reader hands on what it kept before each file it opens (compiler.plaque.scanflush)
         public static final String PLAQUE_SCAN_FLUSH = "plaqueScanFlush";
         // PLAQUE DISTINCT filter: seen-set handle, column, seen-set kind and level, set by the compiler per query;
