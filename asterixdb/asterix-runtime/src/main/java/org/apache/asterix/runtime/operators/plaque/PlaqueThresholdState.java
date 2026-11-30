@@ -17,6 +17,7 @@ public class PlaqueThresholdState {
     private volatile int thresholdSnapshotLength;
     private volatile boolean initialized;
     private final AtomicBoolean dirty = new AtomicBoolean(false);
+    private volatile int version;
     // row test inside the scan (MAX/MIN): rows asked, rows dropped, scans where the test could not be used
     public final LongAdder scanRowsTested = new LongAdder();
     public final LongAdder scanRowsDropped = new LongAdder();
@@ -42,6 +43,7 @@ public class PlaqueThresholdState {
             thresholdSnapshotLength = len;
             initialized = true;
             dirty.set(true);
+            version++;
             return;
         }
         int cmp = comparator.compare(data, start, len, thresholdSnapshot, 0, thresholdSnapshotLength);
@@ -51,6 +53,7 @@ public class PlaqueThresholdState {
             thresholdSnapshotLength = len;
             thresholdSnapshot = copy;
             dirty.set(true);
+            version++;
         }
     }
 
@@ -80,6 +83,11 @@ public class PlaqueThresholdState {
 
     public synchronized void mergeGlobal(byte[] data, int start, int len) throws HyracksDataException {
         update(data, start, len);
+    }
+
+    /** Grows whenever the threshold changes. */
+    public int version() {
+        return version;
     }
 
     public boolean isDirty() {

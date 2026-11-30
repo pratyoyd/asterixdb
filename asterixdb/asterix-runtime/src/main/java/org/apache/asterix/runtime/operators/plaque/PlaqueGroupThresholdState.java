@@ -116,6 +116,12 @@ public class PlaqueGroupThresholdState {
         long normGK = normalize(groupKey, gStart, gLen);
         long normThreshold = normalize(aggValue, aStart, aLen);
 
+        if (!storedFormIdentifiesGroup(groupKey, gStart, gLen)) {
+            poisonedNormalizedKeys.add(normGK);
+            normalizedMap.remove(normGK);
+            return;
+        }
+
         // Check for collision
         ByteArrayWrapper existingOwner = normalizedKeyOwners.get(normGK);
         if (existingOwner != null && !existingOwner.equals(gk)) {
@@ -221,6 +227,15 @@ public class PlaqueGroupThresholdState {
      */
     public byte[] getGroupKeyBytes(ByteArrayWrapper gk) {
         return gk.getBytes();
+    }
+
+    /**
+     * Whether a leaf whose stored min and max both equal the stored form of this group key holds only this group.
+     * Not for a string: it is stored as its first 4 characters with the last bit dropped, so "Brand#11" and
+     * "Brand#55" have the same stored form.
+     */
+    static boolean storedFormIdentifiesGroup(byte[] groupKey, int gStart, int gLen) {
+        return gLen < 1 || ATypeTag.VALUE_TYPE_MAPPING[groupKey[gStart] & 0xFF] != ATypeTag.STRING;
     }
 
     /** The type of the best values the page filter may compare, or null when it must keep every leaf. */

@@ -54,19 +54,30 @@ public class PlaqueDistinctColumnFilterEvaluatorFactory implements IColumnRangeF
         IHyracksTaskContext ctx = filterAccessorProvider.getTaskContext();
         IColumnRangeFilterValueAccessor min = filterAccessorProvider.createRangeFilterValueAccessor(columnPath, true);
         IColumnRangeFilterValueAccessor max = filterAccessorProvider.createRangeFilterValueAccessor(columnPath, false);
-        // a primary key or a column this component does not have gives no per-leaf range
-        if (ctx == null || !(min instanceof ColumnRangeFilterValueAccessor)
-                || ((ColumnRangeFilterValueAccessor) min).getTypeTag() != ATypeTag.BIGINT) {
+        if (ctx == null) {
             return TrueColumnFilterEvaluator.INSTANCE;
         }
         PlaqueDistinctState state =
                 PlaqueThresholdRegistry.INSTANCE.getOrCreateDistinctState(ctx.getJobletContext().getJobId(), handle,
                         ctx.getJobletContext().getServiceContext().getNodeId(), kind);
+        // a primary key, a column this component does not have or one that is not a BIGINT gives no per-leaf range:
+        // such a leaf is skipped only when the set drops every row (a join whose build rows are all dead)
+        if (!(min instanceof ColumnRangeFilterValueAccessor)
+                || ((ColumnRangeFilterValueAccessor) min).getTypeTag() != ATypeTag.BIGINT) {
+            return () -> {
+                state.scanLeaves.increment();
+                if (state.allDead()) {
+                    state.scanLeavesSkipped.increment();
+                    return false;
+                }
+                return true;
+            };
+        }
         return () -> {
             state.scanLeaves.increment();
             long lo = min.getNormalizedValue();
             long hi = max.getNormalizedValue();
-            if (lo <= hi && state.containsRange(lo, hi)) {
+            if (state.allDead() || lo <= hi && state.dropsRange(lo, hi)) {
                 state.scanLeavesSkipped.increment();
                 return false;
             }

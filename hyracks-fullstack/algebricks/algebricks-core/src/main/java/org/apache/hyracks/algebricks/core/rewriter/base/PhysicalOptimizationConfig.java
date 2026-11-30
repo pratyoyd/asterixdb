@@ -86,6 +86,11 @@ public class PhysicalOptimizationConfig {
     private static final String PLAQUE_DISTINCT_LEVEL = "PLAQUE_DISTINCT_LEVEL";
     private static final String PLAQUE_DISTINCT_NOTINMAX = "PLAQUE_DISTINCT_NOTINMAX";
     private static final String PLAQUE_DISTINCT_FLUSH = "PLAQUE_DISTINCT_FLUSH";
+    private static final String PLAQUE_HELPER = "PLAQUE_HELPER";
+    private static final String PLAQUE_HELPER_WALK = "PLAQUE_HELPER_WALK";
+    private static final String PLAQUE_HELPER_MAXKEYS = "PLAQUE_HELPER_MAXKEYS";
+    private static final String PLAQUE_HELPER_MAXLIST = "PLAQUE_HELPER_MAXLIST";
+    private static final String PLAQUE_HELPER_BLOOMBITS = "PLAQUE_HELPER_BLOOMBITS";
 
     private final Properties properties = new Properties();
 
@@ -626,5 +631,45 @@ public class PhysicalOptimizationConfig {
 
     public void setPlaqueDistinctFlush(String v) {
         setString(PLAQUE_DISTINCT_FLUSH, v);
+    }
+
+    public String getPlaqueHelper() {
+        return getString(PLAQUE_HELPER, AlgebricksConfig.PLAQUE_HELPER_DEFAULT);
+    }
+
+    public void setPlaqueHelper(String v) {
+        setString(PLAQUE_HELPER, v);
+    }
+
+    public int getPlaqueHelperWalk() {
+        return getInt(PLAQUE_HELPER_WALK, AlgebricksConfig.PLAQUE_HELPER_WALK_DEFAULT);
+    }
+
+    public void setPlaqueHelperWalk(int v) {
+        setInt(PLAQUE_HELPER_WALK, v);
+    }
+
+    public int getPlaqueHelperMaxKeys() {
+        return getInt(PLAQUE_HELPER_MAXKEYS, AlgebricksConfig.PLAQUE_HELPER_MAXKEYS_DEFAULT);
+    }
+
+    public void setPlaqueHelperMaxKeys(int v) {
+        setInt(PLAQUE_HELPER_MAXKEYS, v);
+    }
+
+    public int getPlaqueHelperMaxList() {
+        return getInt(PLAQUE_HELPER_MAXLIST, AlgebricksConfig.PLAQUE_HELPER_MAXLIST_DEFAULT);
+    }
+
+    public void setPlaqueHelperMaxList(int v) {
+        setInt(PLAQUE_HELPER_MAXLIST, v);
+    }
+
+    public int getPlaqueHelperBloomBits() {
+        return getInt(PLAQUE_HELPER_BLOOMBITS, AlgebricksConfig.PLAQUE_HELPER_BLOOMBITS_DEFAULT);
+    }
+
+    public void setPlaqueHelperBloomBits(int v) {
+        setInt(PLAQUE_HELPER_BLOOMBITS, v);
     }
 }

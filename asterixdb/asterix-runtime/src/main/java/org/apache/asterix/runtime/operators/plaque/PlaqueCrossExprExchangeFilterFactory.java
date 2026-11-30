@@ -26,6 +26,8 @@ public class PlaqueCrossExprExchangeFilterFactory implements IPlaqueExchangeFilt
     public enum CombineOp {
         ADD,
         SUBTRACT,
+        /** build-side value minus the best value */
+        REVERSE_SUBTRACT,
         MULTIPLY,
         DIVIDE
     }
@@ -53,8 +55,11 @@ public class PlaqueCrossExprExchangeFilterFactory implements IPlaqueExchangeFilt
     @Override
     public IPlaqueExchangeFilter createFilter(IHyracksTaskContext ctx) throws HyracksDataException {
         JobId jobId = ctx.getJobletContext().getJobId();
+        // MAX keeps the rows above the bound and MIN those below it; the other way round for b - a. The state must
+        // be created in the query's direction here too: whichever operator opens first creates it.
+        boolean isMax = (filterDirection == FilterDirection.GREATER) != (combineOp == CombineOp.REVERSE_SUBTRACT);
         PlaqueThresholdState thresholdState =
-                PlaqueThresholdRegistry.INSTANCE.getOrCreate(jobId, thresholdHandle, true);
+                PlaqueThresholdRegistry.INSTANCE.getOrCreate(jobId, thresholdHandle, isMax);
         PlaqueBuildSideMinState buildSideState =
                 PlaqueThresholdRegistry.INSTANCE.getBuildSideMinState(jobId, buildSideHandle);
         return new PlaqueCrossExprExchangeFilter(thresholdState, buildSideState, probeColumnIdx, combineOp,
@@ -134,6 +139,8 @@ public class PlaqueCrossExprExchangeFilterFactory implements IPlaqueExchangeFilt
                     return t + c;
                 case SUBTRACT:
                     return t - c;
+                case REVERSE_SUBTRACT:
+                    return c - t;
                 case MULTIPLY:
                     return t * c;
                 case DIVIDE:

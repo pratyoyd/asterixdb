@@ -254,7 +254,30 @@ public class CompilerProperties extends AbstractProperties {
                 STRING,
                 AlgebricksConfig.PLAQUE_DISTINCT_FLUSH_DEFAULT,
                 "PLAQUE DISTINCT filter, early sends: f = tuple filter after each frame, j = join after each probe "
-                        + "frame, o = observer passes early sends on");
+                        + "frame, o = observer passes early sends on"),
+        COMPILER_PLAQUE_HELPER(
+                STRING,
+                AlgebricksConfig.PLAQUE_HELPER_DEFAULT,
+                "PLAQUE helper structure for DISTINCT / MAX / MIN over the build side of a hash join: off, j (Bloom "
+                        + "filter of the build keys), b (+ dead build rows left out, stop), c1 (+ dead keys to the "
+                        + "probe scan, found by walking the hash table), c2 (as c1, found from a list)"),
+        COMPILER_PLAQUE_HELPER_WALK(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_HELPER_WALK_DEFAULT,
+                "PLAQUE helper structure, step c1: joined probe rows between two walks of the hash table; 0 = never"),
+        COMPILER_PLAQUE_HELPER_MAXKEYS(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_HELPER_MAXKEYS_DEFAULT,
+                "PLAQUE helper structure: largest number of dead keys kept per node; 0 = no limit"),
+        COMPILER_PLAQUE_HELPER_MAXLIST(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_HELPER_MAXLIST_DEFAULT,
+                "PLAQUE helper structure, step c2: largest number of entries of the sorted list per join partition; "
+                        + "a partition with more drops its list and walks as in step c1"),
+        COMPILER_PLAQUE_HELPER_BLOOMBITS(
+                INTEGER,
+                AlgebricksConfig.PLAQUE_HELPER_BLOOMBITS_DEFAULT,
+                "PLAQUE helper structure: bits per build key of the Bloom filter of the build keys; 0 = none");
 
         private final IOptionType type;
         private final Object defaultValue;
@@ -379,6 +402,11 @@ public class CompilerProperties extends AbstractProperties {
     public static final String COMPILER_PLAQUE_DISTINCT_NOTINMAX_KEY = Option.COMPILER_PLAQUE_DISTINCT_NOTINMAX.ini();
 
     public static final String COMPILER_PLAQUE_DISTINCT_FLUSH_KEY = Option.COMPILER_PLAQUE_DISTINCT_FLUSH.ini();
+    public static final String COMPILER_PLAQUE_HELPER_KEY = Option.COMPILER_PLAQUE_HELPER.ini();
+    public static final String COMPILER_PLAQUE_HELPER_WALK_KEY = Option.COMPILER_PLAQUE_HELPER_WALK.ini();
+    public static final String COMPILER_PLAQUE_HELPER_MAXKEYS_KEY = Option.COMPILER_PLAQUE_HELPER_MAXKEYS.ini();
+    public static final String COMPILER_PLAQUE_HELPER_MAXLIST_KEY = Option.COMPILER_PLAQUE_HELPER_MAXLIST.ini();
+    public static final String COMPILER_PLAQUE_HELPER_BLOOMBITS_KEY = Option.COMPILER_PLAQUE_HELPER_BLOOMBITS.ini();
 
     public static final int COMPILER_PARALLELISM_AS_STORAGE = 0;
     public static final String COMPILER_DELTALAKE_FILESPLITS_KEY = Option.COMPILER_DELTALAKE_FILESPLITS.ini();

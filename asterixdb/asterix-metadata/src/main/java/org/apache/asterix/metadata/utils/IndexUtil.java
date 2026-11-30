@@ -392,7 +392,9 @@ public class IndexUtil {
         boolean distinctLeafSkip = false;
         if (columnInfo.getPlaqueDistinctColumnHandle() != null) {
             int level = columnInfo.getPlaqueDistinctColumnLevel();
-            distinctLeafSkip = level >= 2 && columnInfo.isPlaqueDistinctColumnBigint();
+            // a column that is not a BIGINT has no usable leaf range; its leaves are skipped only when the set drops
+            // every row (helper structure: all build rows of the join are dead)
+            distinctLeafSkip = level >= 2;
             if (level >= 4 || distinctLeafSkip) {
                 plaqueRowTests.add(new org.apache.asterix.column.filter.iterable.evaluator.PlaqueDistinctRowTest(
                         columnInfo.getPlaqueDistinctColumnHandle(), columnInfo.getPlaqueDistinctColumnSet(),

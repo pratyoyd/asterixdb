@@ -13,6 +13,7 @@ import org.apache.asterix.algebra.operators.physical.PlaqueGroupFilterPOperator;
 import org.apache.asterix.algebra.operators.physical.PlaqueThetaJoinPOperator;
 import org.apache.asterix.om.functions.BuiltinFunctions;
 import org.apache.asterix.runtime.operators.plaque.PlaqueCrossExprExchangeFilterFactory;
+import org.apache.asterix.runtime.operators.plaque.PlaqueJoinHelperFactory;
 import org.apache.commons.lang3.mutable.Mutable;
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.apache.hyracks.algebricks.common.exceptions.AlgebricksException;
@@ -47,11 +48,11 @@ import org.apache.hyracks.algebricks.core.rewriter.base.PhysicalOptimizationConf
 
 public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
 
-    private static final String PLAQUE_FILTER = "plaque-filter";
+    static final String PLAQUE_FILTER = "plaque-filter";
     private static final String PLAQUE_AGGREGATE = "plaque-aggregate";
-    private static final String PLAQUE_HANDLE = "plaque-handle";
+    static final String PLAQUE_HANDLE = "plaque-handle";
     private static final String PLAQUE_CROSS_EXPR = "plaque-cross-expr";
-    private static final String PLAQUE_DISTINCT = "plaque-distinct";
+    static final String PLAQUE_DISTINCT = "plaque-distinct";
 
     @Override
     public boolean rewritePre(Mutable<ILogicalOperator> opRef, IOptimizationContext context) {
@@ -64,10 +65,19 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
 
         PhysicalOptimizationConfig physConf = context.getPhysicalOptimizationConfig();
         if (!physConf.getPlaqueEnabled()) {
-            return false;
+            // step j of the helper structure (a Bloom filter of the join's build keys) is the comparison point
+            // "PLAQUE off plus the known technique": it is attached to the same query shapes without any filter
+            return "j".equals(physConf.getPlaqueHelper())
+                    && rewriteHelperOnly((AbstractLogicalOperator) opRef.getValue(), context, physConf);
         }
 
         AbstractLogicalOperator op = (AbstractLogicalOperator) opRef.getValue();
+
+        // Every filter keeps one state for the whole query. An operator inside a nested plan (the aggregate of a
+        // GROUP BY, a correlated subquery) runs once per group or per outer row, and each run would need its own.
+        if (inNestedPlan(op)) {
+            return false;
+        }
 
         // Path 2: Theta join predicate learning
         if (op.getOperatorTag() == LogicalOperatorTag.INNERJOIN) {
@@ -172,8 +182,201 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         // Shallow filter removed — redundant when deep filter is present.
         // The deep filter already prunes tuples before the hash-partition exchange.
 
+        attachHelper(aggOp, aggOp.getInputs().get(0), filteredVar,
+                isMax ? PlaqueJoinHelperFactory.MAX : PlaqueJoinHelperFactory.MIN, handle, null, physConf, context);
+
         context.computeAndSetTypeEnvironmentForOperator(aggOp);
         return true;
+    }
+
+    // ==================== Helper structure ====================
+
+    /** PLAQUE is off and the helper structure is at step j: only the Bloom filter of the build keys is attached. */
+    private boolean rewriteHelperOnly(AbstractLogicalOperator op, IOptimizationContext context,
+            PhysicalOptimizationConfig physConf) throws AlgebricksException {
+        if (inNestedPlan(op) || Boolean.TRUE.equals(op.getAnnotations().get(PlaqueHelperJobGenRule.PLAQUE_HELPER))) {
+            return false;
+        }
+        if (op.getOperatorTag() == LogicalOperatorTag.DISTINCT) {
+            DistinctOperator distinctOp = (DistinctOperator) op;
+            if (distinctOp.getExpressions().size() != 1 || distinctOp.getExpressions().get(0).getValue()
+                    .getExpressionTag() != LogicalExpressionTag.VARIABLE) {
+                return false;
+            }
+            op.getAnnotations().put(PlaqueHelperJobGenRule.PLAQUE_HELPER, true);
+            LogicalVariable[] keyVar = { ((VariableReferenceExpression) distinctOp.getExpressions().get(0).getValue())
+                    .getVariableReference() };
+            Mutable<ILogicalOperator> ref = distinctObserverPosition(distinctOp, keyVar);
+            return attachHelper(op, ref, keyVar[0], PlaqueJoinHelperFactory.DISTINCT, null, null, physConf, context);
+        }
+        if (op.getOperatorTag() != LogicalOperatorTag.AGGREGATE) {
+            return false;
+        }
+        AggregateOperator aggOp = (AggregateOperator) op;
+        ILogicalExpression expr = aggOp.getExpressions().size() == 1 ? aggOp.getExpressions().get(0).getValue() : null;
+        if (!(expr instanceof AggregateFunctionCallExpression)) {
+            return false;
+        }
+        AggregateFunctionCallExpression aggExpr = (AggregateFunctionCallExpression) expr;
+        boolean isMax = aggExpr.getFunctionIdentifier().equals(BuiltinFunctions.LOCAL_SQL_MAX);
+        if (!isMax && !aggExpr.getFunctionIdentifier().equals(BuiltinFunctions.LOCAL_SQL_MIN)
+                || aggExpr.getArguments().size() != 1
+                || !(aggExpr.getArguments().get(0).getValue() instanceof VariableReferenceExpression)) {
+            return false;
+        }
+        op.getAnnotations().put(PlaqueHelperJobGenRule.PLAQUE_HELPER, true);
+        return attachHelper(op, aggOp.getInputs().get(0),
+                ((VariableReferenceExpression) aggExpr.getArguments().get(0).getValue()).getVariableReference(),
+                isMax ? PlaqueJoinHelperFactory.MAX : PlaqueJoinHelperFactory.MIN, null, null, physConf, context);
+    }
+
+    /**
+     * Helper structure: learner is a MAX / MIN-only aggregate or a single-column DISTINCT, and answerVar its column.
+     * If the first join below it is an inner or left outer join on one equality whose second input (the build side
+     * of a hash join) produces answerVar, the join is marked for PlaqueHelperJobGenRule and a filter on the join key
+     * is put on the first input (the probe side), reading the set of dead keys the join will keep. Only operators
+     * that pass every row on may lie between the learner and the join: a row the join has output must reach the
+     * learner, or its key would be called dead wrongly.
+     *
+     * @param answerHandle the handle of the best value or of the seen-set; null when PLAQUE itself is off
+     * @return whether the plan was changed
+     */
+    private boolean attachHelper(AbstractLogicalOperator learner, Mutable<ILogicalOperator> startRef,
+            LogicalVariable answerVar, int kind, String answerHandle, String answerSetKind,
+            PhysicalOptimizationConfig physConf, IOptimizationContext context) throws AlgebricksException {
+        String step = physConf.getPlaqueHelper();
+        if (!"j".equals(step) && !"b".equals(step) && !"c1".equals(step) && !"c2".equals(step)) {
+            return false;
+        }
+        ILogicalOperator op = startRef.getValue();
+        while (true) {
+            LogicalOperatorTag tag = op.getOperatorTag();
+            boolean own =
+                    tag == LogicalOperatorTag.SELECT && (Boolean.TRUE.equals(op.getAnnotations().get(PLAQUE_FILTER))
+                            || Boolean.TRUE.equals(op.getAnnotations().get(PLAQUE_DISTINCT)));
+            if (tag != LogicalOperatorTag.ASSIGN && tag != LogicalOperatorTag.PROJECT
+                    && tag != LogicalOperatorTag.EXCHANGE && !own) {
+                break;
+            }
+            op = op.getInputs().get(0).getValue();
+        }
+        if (op.getOperatorTag() != LogicalOperatorTag.INNERJOIN
+                && op.getOperatorTag() != LogicalOperatorTag.LEFTOUTERJOIN) {
+            return false;
+        }
+        AbstractBinaryJoinOperator joinOp = (AbstractBinaryJoinOperator) op;
+        if (joinOp.getAnnotations().containsKey(PLAQUE_CROSS_EXPR)
+                || joinOp.getAnnotations().containsKey(PLAQUE_THETA_JOIN)
+                || joinOp.getAnnotations().containsKey(PlaqueHelperJobGenRule.PLAQUE_HELPER)
+                || !variableProducedBelow(joinOp.getInputs().get(1).getValue(), answerVar)) {
+            return false;
+        }
+        // one equality between a column of each input, so that a probe row meets every build row with its key
+        ILogicalExpression cond = joinOp.getCondition().getValue();
+        if (cond.getExpressionTag() != LogicalExpressionTag.FUNCTION_CALL) {
+            return false;
+        }
+        AbstractFunctionCallExpression eq = (AbstractFunctionCallExpression) cond;
+        if (!eq.getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.EQ) || eq.getArguments().size() != 2
+                || eq.getArguments().get(0).getValue().getExpressionTag() != LogicalExpressionTag.VARIABLE
+                || eq.getArguments().get(1).getValue().getExpressionTag() != LogicalExpressionTag.VARIABLE) {
+            return false;
+        }
+        LogicalVariable v0 = ((VariableReferenceExpression) eq.getArguments().get(0).getValue()).getVariableReference();
+        LogicalVariable v1 = ((VariableReferenceExpression) eq.getArguments().get(1).getValue()).getVariableReference();
+        ILogicalOperator probeInput = joinOp.getInputs().get(0).getValue();
+        ILogicalOperator buildInput = joinOp.getInputs().get(1).getValue();
+        LogicalVariable probeKey;
+        LogicalVariable buildKey;
+        if (variableProducedBelow(probeInput, v0) && variableProducedBelow(buildInput, v1)) {
+            probeKey = v0;
+            buildKey = v1;
+        } else if (variableProducedBelow(probeInput, v1) && variableProducedBelow(buildInput, v0)) {
+            probeKey = v1;
+            buildKey = v0;
+        } else {
+            return false;
+        }
+        Mutable<ILogicalOperator> keyRef = findProbeKeyPosition(joinOp.getInputs().get(0), probeKey);
+        if (keyRef == null) {
+            return false;
+        }
+
+        String deadHandle = "plaque-helper-" + context.newVar();
+        String setKind = physConf.getPlaqueDistinctSet();
+        PlaqueHelperJobGenRule.Info info = new PlaqueHelperJobGenRule.Info();
+        info.answerVar = answerVar;
+        info.probeKey = probeKey;
+        info.buildKey = buildKey;
+        info.config.step = step;
+        info.config.kind = kind;
+        info.config.answerHandle = answerHandle;
+        info.config.answerSetKind = answerSetKind;
+        info.config.deadHandle = deadHandle;
+        info.config.deadSetKind = setKind;
+        info.config.leftOuter = joinOp.getJoinKind() == JoinKind.LEFT_OUTER;
+        info.config.walkEvery = physConf.getPlaqueHelperWalk();
+        info.config.maxKeys = physConf.getPlaqueHelperMaxKeys();
+        info.config.maxList = physConf.getPlaqueHelperMaxList();
+        info.config.bloomBits = physConf.getPlaqueHelperBloomBits();
+        info.config.propagation = physConf.getPlaquePropagation();
+        info.config.propagationInterval = physConf.getPlaquePropagationInterval();
+        joinOp.getAnnotations().put(PlaqueHelperJobGenRule.PLAQUE_HELPER, info);
+        // joined rows must reach the learner without waiting in the join's result frame: it is the learner that
+        // makes build rows dead
+        String flush = physConf.getPlaqueDistinctFlush();
+        if (!"j".equals(step)) {
+            joinOp.getAnnotations().put(OperatorAnnotations.FLUSH_PROBE_OUTPUT, flush.contains("j"));
+        }
+
+        // the DISTINCT tuple filter on the probe side's join key, reading the set of dead keys; the annotations make
+        // PlaquePageFilterRule give the scan below it the DISTINCT row drop and page / file skipping on that key
+        SelectOperator filter = createPlaqueDistinctSelect(learner, keyRef, probeKey, deadHandle, setKind, false,
+                flush.contains("f"), physConf);
+        filter.getAnnotations().put("plaque-distinct-var", probeKey);
+        filter.getAnnotations().put("plaque-distinct-set", setKind);
+        filter.getAnnotations().put("plaque-distinct-level", physConf.getPlaqueDistinctLevel());
+        filter.getAnnotations().put("plaque-distinct-notinmax", physConf.getPlaqueDistinctNotInMax());
+        context.computeAndSetTypeEnvironmentForOperator(filter);
+        return true;
+    }
+
+    /**
+     * Where the probe side's join key first exists: the reference to the ASSIGN or scan that produces it, reached
+     * from the join's probe input through operators below which a row with a dead key may be dropped (row-by-row
+     * operators and inner joins); null if another operator is on the way.
+     */
+    private Mutable<ILogicalOperator> findProbeKeyPosition(Mutable<ILogicalOperator> startRef, LogicalVariable key)
+            throws AlgebricksException {
+        Mutable<ILogicalOperator> ref = startRef;
+        while (true) {
+            ILogicalOperator op = ref.getValue();
+            Mutable<ILogicalOperator> next = op.getInputs().isEmpty() ? null : op.getInputs().get(0);
+            switch (op.getOperatorTag()) {
+                case ASSIGN:
+                    if (((AssignOperator) op).getVariables().contains(key)) {
+                        return ref;
+                    }
+                    break;
+                case DATASOURCESCAN:
+                    return ref;
+                case PROJECT:
+                case EXCHANGE:
+                case SELECT:
+                    break;
+                case INNERJOIN:
+                    if (!variableProducedBelow(next.getValue(), key)) {
+                        next = op.getInputs().get(1);
+                    }
+                    break;
+                default:
+                    return null;
+            }
+            if (next == null) {
+                return null;
+            }
+            ref = next;
+        }
     }
 
     private SelectOperator createPlaqueFilter(AggregateOperator aggOp, Mutable<ILogicalOperator> insertionRef,
@@ -238,6 +441,35 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         }
 
         return new Mutable[] { null, null };
+    }
+
+    /** Whether op is part of a nested plan: its inputs lead to that plan's NESTEDTUPLESOURCE. */
+    static boolean inNestedPlan(ILogicalOperator op) {
+        for (Mutable<ILogicalOperator> input : op.getInputs()) {
+            if (inNestedPlan(input.getValue())) {
+                return true;
+            }
+        }
+        return op.getOperatorTag() == LogicalOperatorTag.NESTEDTUPLESOURCE;
+    }
+
+    /**
+     * Whether rows may be dropped below op for the sake of an operator above it: op hands each row of its first
+     * input on, drops it or pairs it with rows of the other input, so removing a row below removes only that row's
+     * results above. ORDER, LIMIT, GROUP, a window and the like can need rows the operator above does not.
+     */
+    static boolean passesRowsThrough(ILogicalOperator op) {
+        switch (op.getOperatorTag()) {
+            case ASSIGN:
+            case SELECT:
+            case PROJECT:
+            case EXCHANGE:
+            case INNERJOIN:
+            case LEFTOUTERJOIN:
+                return true;
+            default:
+                return false;
+        }
     }
 
     private boolean variableProducedBelow(ILogicalOperator op, LogicalVariable var) throws AlgebricksException {
@@ -396,6 +628,46 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
 
     // ==================== Cross-Table Expression Path ====================
 
+    /** How the bound on the probe column a is built from the best value t and the build column b. */
+    static final class CrossExprBound {
+        final PlaqueCrossExprExchangeFilterFactory.CombineOp combineOp;
+        /** whether the bound uses min(b); otherwise max(b) */
+        final boolean trackMin;
+        final PlaqueCrossExprExchangeFilterFactory.FilterDirection filterDirection;
+
+        CrossExprBound(PlaqueCrossExprExchangeFilterFactory.CombineOp combineOp, boolean trackMin,
+                PlaqueCrossExprExchangeFilterFactory.FilterDirection filterDirection) {
+            this.combineOp = combineOp;
+            this.trackMin = trackMin;
+            this.filterDirection = filterDirection;
+        }
+    }
+
+    /**
+     * A probe row can only improve the best value t if its a passes the bound, whatever b it joins with:
+     * <pre>
+     * MAX(a - b): a > t + min(b)    MIN(a - b): a < t + max(b)
+     * MAX(a + b): a > t - max(b)    MIN(a + b): a < t - min(b)
+     * MAX(b - a): a < max(b) - t    MIN(b - a): a > min(b) - t
+     * </pre>
+     */
+    static CrossExprBound crossExprBound(boolean isSubtract, boolean buildIsFirstArg, boolean isMax) {
+        PlaqueCrossExprExchangeFilterFactory.FilterDirection greaterForMax =
+                isMax ? PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER
+                        : PlaqueCrossExprExchangeFilterFactory.FilterDirection.LESS;
+        PlaqueCrossExprExchangeFilterFactory.FilterDirection lessForMax =
+                isMax ? PlaqueCrossExprExchangeFilterFactory.FilterDirection.LESS
+                        : PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER;
+        if (!isSubtract) {
+            return new CrossExprBound(PlaqueCrossExprExchangeFilterFactory.CombineOp.SUBTRACT, !isMax, greaterForMax);
+        }
+        if (buildIsFirstArg) {
+            return new CrossExprBound(PlaqueCrossExprExchangeFilterFactory.CombineOp.REVERSE_SUBTRACT, !isMax,
+                    lessForMax);
+        }
+        return new CrossExprBound(PlaqueCrossExprExchangeFilterFactory.CombineOp.ADD, isMax, greaterForMax);
+    }
+
     /**
      * Detects MAX(subtract(probeVar, buildVar)) or similar cross-table expressions
      * above a hash join. If found, injects build-side observer on the join and
@@ -416,7 +688,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                     break;
                 }
             }
-            if (current.getInputs().isEmpty())
+            if (!passesRowsThrough(current))
                 break;
             current = current.getInputs().get(0).getValue();
         }
@@ -434,29 +706,11 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         AbstractFunctionCallExpression funcExpr = (AbstractFunctionCallExpression) expr;
         FunctionIdentifier fid = funcExpr.getFunctionIdentifier();
 
-        // Determine CombineOp and BuildBound based on expression and aggregate type
-        PlaqueCrossExprExchangeFilterFactory.CombineOp combineOp;
-        boolean trackMin;
-        if (fid.equals(BuiltinFunctions.NUMERIC_SUBTRACT)) {
-            // MAX(a - b): filter a > t + min(b), so CombineOp=ADD, trackMin=true
-            combineOp = PlaqueCrossExprExchangeFilterFactory.CombineOp.ADD;
-            trackMin = true;
-        } else if (fid.equals(BuiltinFunctions.NUMERIC_ADD)) {
-            // MAX(a + b): filter a > t - min(b), so CombineOp=SUBTRACT, trackMin=true
-            combineOp = PlaqueCrossExprExchangeFilterFactory.CombineOp.SUBTRACT;
-            trackMin = true;
-        } else {
+        boolean isSubtract = fid.equals(BuiltinFunctions.NUMERIC_SUBTRACT);
+        if (!isSubtract && !fid.equals(BuiltinFunctions.NUMERIC_ADD)) {
             System.out.println("PLAQUE_CROSSEXPR: unsupported function " + fid);
             return false; // Only subtract and add for now
         }
-        System.out.println("PLAQUE_CROSSEXPR: detected " + fid + " with combineOp=" + combineOp);
-        // For MIN aggregate, flip everything
-        if (!isMax) {
-            trackMin = !trackMin;
-        }
-        PlaqueCrossExprExchangeFilterFactory.FilterDirection filterDirection =
-                isMax ? PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER
-                        : PlaqueCrossExprExchangeFilterFactory.FilterDirection.LESS;
 
         if (funcExpr.getArguments().size() != 2)
             return false;
@@ -480,7 +734,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                 joinOp = (AbstractBinaryJoinOperator) current;
                 break;
             }
-            if (current.getInputs().isEmpty())
+            if (!passesRowsThrough(current))
                 break;
             current = current.getInputs().get(0).getValue();
         }
@@ -513,17 +767,13 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             // var0 is from build, var1 is from probe → swap
             probeVar = var1;
             buildVar = var0;
-            // For subtract: expression is (build - probe) not (probe - build)
-            // MAX(b - a): filter a < max(b) - t → different combineOp
-            if (fid.equals(BuiltinFunctions.NUMERIC_SUBTRACT)) {
-                combineOp = PlaqueCrossExprExchangeFilterFactory.CombineOp.SUBTRACT;
-                trackMin = false; // track MAX of build side
-                filterDirection = isMax ? PlaqueCrossExprExchangeFilterFactory.FilterDirection.LESS
-                        : PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER;
-            }
         } else {
             return false; // Both from same side — not a cross-table expression
         }
+        CrossExprBound crossExprBound = crossExprBound(isSubtract, buildVar == var0, isMax);
+        PlaqueCrossExprExchangeFilterFactory.CombineOp combineOp = crossExprBound.combineOp;
+        boolean trackMin = crossExprBound.trackMin;
+        PlaqueCrossExprExchangeFilterFactory.FilterDirection filterDirection = crossExprBound.filterDirection;
 
         // Generate handles
         String thresholdHandle = "plaque-crossexpr-t-" + context.newVar();
@@ -588,7 +838,10 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                 if (below.getOperatorTag() == LogicalOperatorTag.ORDER) {
                     break;
                 }
-                if (below.getInputs().isEmpty()) {
+                // anything that drops or adds rows between the two makes it something other than a Top-K
+                LogicalOperatorTag belowTag = below.getOperatorTag();
+                if (belowTag != LogicalOperatorTag.ASSIGN && belowTag != LogicalOperatorTag.PROJECT
+                        && belowTag != LogicalOperatorTag.EXCHANGE) {
                     below = null;
                     break;
                 }
@@ -641,7 +894,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                     break;
                 }
             }
-            if (current.getInputs().isEmpty())
+            if (!passesRowsThrough(current))
                 break;
             current = current.getInputs().get(0).getValue();
         }
@@ -658,22 +911,13 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         AbstractFunctionCallExpression funcExpr = (AbstractFunctionCallExpression) expr;
         FunctionIdentifier fid = funcExpr.getFunctionIdentifier();
 
-        PlaqueCrossExprExchangeFilterFactory.CombineOp combineOp;
-        boolean trackMin;
-        if (fid.equals(BuiltinFunctions.NUMERIC_SUBTRACT)) {
-            combineOp = PlaqueCrossExprExchangeFilterFactory.CombineOp.ADD;
-            trackMin = true;
-        } else if (fid.equals(BuiltinFunctions.NUMERIC_ADD)) {
-            combineOp = PlaqueCrossExprExchangeFilterFactory.CombineOp.SUBTRACT;
-            trackMin = true;
-        } else {
+        boolean isSubtract = fid.equals(BuiltinFunctions.NUMERIC_SUBTRACT);
+        if (!isSubtract && !fid.equals(BuiltinFunctions.NUMERIC_ADD)) {
             return false;
         }
 
         // DESC Top-K = MAX direction
         boolean isMax = true;
-        PlaqueCrossExprExchangeFilterFactory.FilterDirection filterDirection =
-                PlaqueCrossExprExchangeFilterFactory.FilterDirection.GREATER;
 
         if (funcExpr.getArguments().size() != 2)
             return false;
@@ -694,11 +938,11 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                 joinOp = (AbstractBinaryJoinOperator) current;
                 break;
             }
-            if (current.getInputs().isEmpty())
+            if (!passesRowsThrough(current))
                 break;
             current = current.getInputs().get(0).getValue();
         }
-        if (joinOp == null) {
+        if (joinOp == null || joinOp.getJoinKind() != JoinKind.INNER) {
             return false;
         }
 
@@ -728,13 +972,11 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             // var0 is in input 1 (build), var1 is in input 0 (probe)
             probeVar = var1;
             buildVar = var0;
-            // Expression is subtract(buildVar, probeVar) → need to flip filter direction
-            if (fid.equals(BuiltinFunctions.NUMERIC_SUBTRACT)) {
-                combineOp = PlaqueCrossExprExchangeFilterFactory.CombineOp.SUBTRACT;
-                trackMin = false;
-                filterDirection = PlaqueCrossExprExchangeFilterFactory.FilterDirection.LESS;
-            }
         }
+        CrossExprBound crossExprBound = crossExprBound(isSubtract, buildVar == var0, isMax);
+        PlaqueCrossExprExchangeFilterFactory.CombineOp combineOp = crossExprBound.combineOp;
+        boolean trackMin = crossExprBound.trackMin;
+        PlaqueCrossExprExchangeFilterFactory.FilterDirection filterDirection = crossExprBound.filterDirection;
 
         // Generate handles
         String thresholdHandle = "plaque-topk-t-" + context.newVar();
@@ -804,6 +1046,12 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             return false;
         }
         AggregateOperator nestedAgg = (AggregateOperator) nestedRoot;
+        // Rows are dropped because they cannot change one MAX/MIN. Any other aggregate of the group (COUNT, SUM,
+        // a second MAX/MIN) would be computed over the rows that are left.
+        if (gByOp.getNestedPlans().size() != 1 || nestedPlan.getRoots().size() != 1
+                || nestedAgg.getExpressions().size() != 1) {
+            return false;
+        }
 
         // Find a LOCAL_SQL_MAX or LOCAL_SQL_MIN in the nested aggregate
         int eligibleIdx = -1;
@@ -847,11 +1095,6 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         nestedAgg.setPhysicalOperator(new PlaqueGroupByAggregatePOperator(handle, isMax, propagationEnabled,
                 propagationInterval, groupKeyVar));
 
-        // Remove any scalar PLAQUE filter that was inserted into the nested plan
-        // (the scalar path fires on AGGREGATE before GROUP visits, inserting SELECT between
-        // AGGREGATE and NESTEDTUPLESOURCE, which breaks PushGroupByIntoSortRule)
-        rewriteGroupByNestedPlan(nestedAgg);
-
         // Find filter insertion point below the GROUP BY's input
         boolean pushThroughJoin = physConf.getPlaquePushThroughJoin();
         Mutable<ILogicalOperator>[] insertionPoints =
@@ -874,24 +1117,6 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
 
         context.computeAndSetTypeEnvironmentForOperator(gByOp);
         return true;
-    }
-
-    /**
-     * Remove scalar PLAQUE filter (SELECT with "plaque-filter" annotation) from the nested plan
-     * of a GROUP BY aggregate. This restores AGGREGATE -> NESTEDTUPLESOURCE which is required
-     * by PushGroupByIntoSortRule.
-     */
-    private void rewriteGroupByNestedPlan(AggregateOperator nestedAgg) {
-        if (nestedAgg.getInputs().isEmpty())
-            return;
-        ILogicalOperator child = nestedAgg.getInputs().get(0).getValue();
-        if (child.getOperatorTag() == LogicalOperatorTag.SELECT) {
-            SelectOperator selectChild = (SelectOperator) child;
-            if (Boolean.TRUE.equals(selectChild.getAnnotations().get(PLAQUE_FILTER))) {
-                // Bypass the select: connect aggregate directly to what's below it
-                nestedAgg.getInputs().set(0, selectChild.getInputs().get(0));
-            }
-        }
     }
 
     private SelectOperator createPlaqueGroupFilter(GroupByOperator gByOp, Mutable<ILogicalOperator> insertionRef,
@@ -922,28 +1147,9 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         if (distinctExpr.getExpressionTag() != LogicalExpressionTag.VARIABLE) {
             return false;
         }
-        LogicalVariable keyVar = ((VariableReferenceExpression) distinctExpr).getVariableReference();
-
-        // Observer position: as low as ASSIGN and PROJECT allow. SELECT DISTINCT x is a DISTINCT over the record
-        // {"x": $v}; observing $v instead is equivalent and is the value the scan filter can test.
-        Mutable<ILogicalOperator> observerRef = distinctOp.getInputs().get(0);
-        while (true) {
-            ILogicalOperator op = observerRef.getValue();
-            if (op.getOperatorTag() == LogicalOperatorTag.ASSIGN) {
-                AssignOperator assignOp = (AssignOperator) op;
-                int idx = assignOp.getVariables().indexOf(keyVar);
-                if (idx >= 0) {
-                    LogicalVariable fieldVar = singleFieldRecordVariable(assignOp.getExpressions().get(idx).getValue());
-                    if (fieldVar == null) {
-                        break;
-                    }
-                    keyVar = fieldVar;
-                }
-            } else if (op.getOperatorTag() != LogicalOperatorTag.PROJECT) {
-                break;
-            }
-            observerRef = op.getInputs().get(0);
-        }
+        LogicalVariable[] keyVarOut = { ((VariableReferenceExpression) distinctExpr).getVariableReference() };
+        Mutable<ILogicalOperator> observerRef = distinctObserverPosition(distinctOp, keyVarOut);
+        LogicalVariable keyVar = keyVarOut[0];
         if (!variableProducedBelow(observerRef.getValue(), keyVar)) {
             return false;
         }
@@ -978,8 +1184,38 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
                 }
             }
         }
+        attachHelper(distinctOp, observer.getInputs().get(0), keyVar, PlaqueJoinHelperFactory.DISTINCT, handle, kind,
+                physConf, context);
         context.computeAndSetTypeEnvironmentForOperator(distinctOp);
         return true;
+    }
+
+    /**
+     * Observer position: as low as ASSIGN and PROJECT allow. SELECT DISTINCT x is a DISTINCT over the record
+     * {"x": $v}; observing $v instead is equivalent and is the value the scan filter can test.
+     *
+     * @param keyVar in: the DISTINCT's variable; out: the variable to observe at the returned position
+     */
+    private Mutable<ILogicalOperator> distinctObserverPosition(DistinctOperator distinctOp, LogicalVariable[] keyVar) {
+        Mutable<ILogicalOperator> observerRef = distinctOp.getInputs().get(0);
+        while (true) {
+            ILogicalOperator op = observerRef.getValue();
+            if (op.getOperatorTag() == LogicalOperatorTag.ASSIGN) {
+                AssignOperator assignOp = (AssignOperator) op;
+                int idx = assignOp.getVariables().indexOf(keyVar[0]);
+                if (idx >= 0) {
+                    LogicalVariable fieldVar = singleFieldRecordVariable(assignOp.getExpressions().get(idx).getValue());
+                    if (fieldVar == null) {
+                        break;
+                    }
+                    keyVar[0] = fieldVar;
+                }
+            } else if (op.getOperatorTag() != LogicalOperatorTag.PROJECT) {
+                break;
+            }
+            observerRef = op.getInputs().get(0);
+        }
+        return observerRef;
     }
 
     /** $v if expr is a record constructor with the single field {"name": $v}, else null. */
@@ -1034,7 +1270,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
     }
 
     /** Inserts the observer or the filter above the operator at insertionRef. */
-    private SelectOperator createPlaqueDistinctSelect(DistinctOperator distinctOp,
+    private SelectOperator createPlaqueDistinctSelect(AbstractLogicalOperator distinctOp,
             Mutable<ILogicalOperator> insertionRef, LogicalVariable keyVar, String handle, String kind,
             boolean observer, boolean flush, PhysicalOptimizationConfig physConf) {
         ILogicalOperator below = insertionRef.getValue();

@@ -1,8 +1,11 @@
 package org.apache.asterix.optimizer.rules;
 
+import java.util.List;
+
 import org.apache.asterix.metadata.declared.DatasetDataSource;
 import org.apache.asterix.metadata.utils.DatasetUtil;
 import org.apache.asterix.om.functions.BuiltinFunctions;
+import org.apache.asterix.om.typecomputer.impl.TypeComputeUtils;
 import org.apache.asterix.om.types.ARecordType;
 import org.apache.asterix.om.types.ATypeTag;
 import org.apache.asterix.om.types.BuiltinType;
@@ -11,6 +14,7 @@ import org.apache.asterix.om.utils.ConstantExpressionUtil;
 import org.apache.asterix.runtime.projection.ColumnDatasetProjectionFiltrationInfo;
 import org.apache.asterix.runtime.projection.ExternalDatasetProjectionFiltrationInfo;
 import org.apache.commons.lang3.mutable.Mutable;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.hyracks.algebricks.common.exceptions.AlgebricksException;
 import org.apache.hyracks.algebricks.core.algebra.base.ILogicalExpression;
 import org.apache.hyracks.algebricks.core.algebra.base.ILogicalOperator;
@@ -19,7 +23,6 @@ import org.apache.hyracks.algebricks.core.algebra.base.LogicalExpressionTag;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalOperatorTag;
 import org.apache.hyracks.algebricks.core.algebra.base.LogicalVariable;
 import org.apache.hyracks.algebricks.core.algebra.expressions.AbstractFunctionCallExpression;
-import org.apache.hyracks.algebricks.core.algebra.expressions.ConstantExpression;
 import org.apache.hyracks.algebricks.core.algebra.expressions.VariableReferenceExpression;
 import org.apache.hyracks.algebricks.core.algebra.metadata.IProjectionFiltrationInfo;
 import org.apache.hyracks.algebricks.core.algebra.operators.logical.AbstractLogicalOperator;
@@ -131,11 +134,12 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             if (probeVar == null || buildHandle == null || combineOpObj == null || filterDirObj == null) {
                 return false;
             }
-            return attachCrossExprPageFilter(aggOp, aggOp.getInputs().get(0), handle, isMax, probeVar, buildHandle,
-                    ((Enum<?>) combineOpObj).name(), ((Enum<?>) filterDirObj).name());
+            return attachCrossExprPageFilter(aggOp, aggOp.getInputs().get(0).getValue(), handle, isMax, probeVar,
+                    buildHandle, ((Enum<?>) combineOpObj).name(), ((Enum<?>) filterDirObj).name());
         }
 
-        boolean attached = attachPageFilter(aggOp, aggOp.getInputs().get(0), handle, isMax, filteredVar);
+        boolean attached =
+                attachPageFilter(aggOp, aggOp.getInputs().get(0).getValue(), handle, isMax, filteredVar, true);
         if (context.getPhysicalOptimizationConfig().getPlaqueRowFilter()
                 && attachRowTest(aggOp.getInputs().get(0).getValue(), handle, isMax, filteredVar,
                         context.getPhysicalOptimizationConfig().getPlaqueScanFlush())) {
@@ -154,64 +158,107 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
     private boolean attachRowTest(ILogicalOperator root, String handle, boolean isMax, LogicalVariable filteredVar,
             boolean scanFlush) {
         AssignOperator assignOp = findAssignForRowTest(root, filteredVar);
-        if (assignOp == null) {
+        ScanField field = assignOp == null ? null : scanFieldOf(assignOp, filteredVar);
+        if (field == null) {
             return false;
         }
-        ILogicalExpression expr =
-                assignOp.getExpressions().get(assignOp.getVariables().indexOf(filteredVar)).getValue();
+        IProjectionFiltrationInfo info = field.scan.getProjectionFiltrationInfo();
+        if (info instanceof ColumnDatasetProjectionFiltrationInfo) {
+            ((ColumnDatasetProjectionFiltrationInfo) info).setPlaqueRowTest(handle, isMax, new ARecordType(
+                    "plaque_row_test_path", new String[] { field.name }, new IAType[] { BuiltinType.ANY }, false));
+            ((ColumnDatasetProjectionFiltrationInfo) info).setPlaqueScanFlush(scanFlush);
+            return true;
+        }
+        if (info instanceof ExternalDatasetProjectionFiltrationInfo && field.byName
+                && DatasetUtil.isIcebergTable(((DatasetDataSource) field.scan.getDataSource()).getDataset())) {
+            ((ExternalDatasetProjectionFiltrationInfo) info).setPlaqueScanRowTest(handle, isMax, field.name);
+            ((ExternalDatasetProjectionFiltrationInfo) info).setPlaqueScanFlush(scanFlush);
+            return true;
+        }
+        return false;
+    }
+
+    /** A variable that is a top-level field of the record of a dataset scan. */
+    private static final class ScanField {
+        final DataSourceScanOperator scan;
+        final String name;
+        /** accessed by name: the field is not declared in the dataset's type */
+        final boolean byName;
+
+        ScanField(DataSourceScanOperator scan, String name, boolean byName) {
+            this.scan = scan;
+            this.name = name;
+            this.byName = byName;
+        }
+    }
+
+    /**
+     * The scan and field behind var, if assignOp defines var as a top-level field of the record (not of a meta part)
+     * of the dataset scan below it, with only row-by-row operators in between; else null.
+     */
+    private ScanField scanFieldOf(AssignOperator assignOp, LogicalVariable var) {
+        ILogicalExpression expr = assignOp.getExpressions().get(assignOp.getVariables().indexOf(var)).getValue();
         if (!(expr instanceof AbstractFunctionCallExpression)
                 || ((AbstractFunctionCallExpression) expr).getArguments().size() != 2) {
-            return false;
+            return null;
         }
         AbstractFunctionCallExpression funcExpr = (AbstractFunctionCallExpression) expr;
         boolean byIndex = funcExpr.getFunctionIdentifier().equals(BuiltinFunctions.FIELD_ACCESS_BY_INDEX);
         boolean byName = funcExpr.getFunctionIdentifier().equals(BuiltinFunctions.FIELD_ACCESS_BY_NAME);
         ILogicalExpression recordExpr = funcExpr.getArguments().get(0).getValue();
         if (!(byIndex || byName) || recordExpr.getExpressionTag() != LogicalExpressionTag.VARIABLE) {
-            return false;
+            return null;
         }
         ILogicalOperator current = assignOp.getInputs().get(0).getValue();
         while (current.getOperatorTag() != LogicalOperatorTag.DATASOURCESCAN) {
             if (!isRowWise(current.getOperatorTag())) {
-                return false;
+                return null;
             }
             current = current.getInputs().get(0).getValue();
         }
         DataSourceScanOperator scanOp = (DataSourceScanOperator) current;
-        IProjectionFiltrationInfo info = scanOp.getProjectionFiltrationInfo();
-        // the field must be one of the record's, not of a meta part: the scan's row filter reads the record only
         if (!(scanOp.getDataSource() instanceof DatasetDataSource)
                 || !((VariableReferenceExpression) recordExpr).getVariableReference().equals(
                         ((DatasetDataSource) scanOp.getDataSource()).getDataRecordVariable(scanOp.getVariables()))) {
-            return false;
+            return null;
         }
-        DatasetDataSource ds = (DatasetDataSource) scanOp.getDataSource();
         String fieldName = byName ? ConstantExpressionUtil.getStringArgument(funcExpr, 1) : null;
         if (byIndex) {
             Integer fieldIndex = ConstantExpressionUtil.getIntArgument(funcExpr, 1);
-            IAType itemType = ds.getItemType();
+            IAType itemType = ((DatasetDataSource) scanOp.getDataSource()).getItemType();
             if (fieldIndex == null || !(itemType instanceof ARecordType) || fieldIndex < 0
                     || fieldIndex >= ((ARecordType) itemType).getFieldNames().length) {
-                return false;
+                return null;
             }
             fieldName = ((ARecordType) itemType).getFieldNames()[fieldIndex];
         }
-        if (fieldName == null) {
-            return false;
+        return fieldName == null ? null : new ScanField(scanOp, fieldName, byName);
+    }
+
+    /**
+     * For the page filters of native columnar storage: the scan and field behind var, if var is a declared field of
+     * a columnar dataset, not a string, and its scan is reached from root only through operators below which a row
+     * may be dropped (see {@link #findDefiningAssign}; with throughLeftOuterJoin, also the outer input of a left
+     * outer join); else null.
+     */
+    private ScanField findColumnScanField(ILogicalOperator root, LogicalVariable var, boolean throughLeftOuterJoin) {
+        AssignOperator assignOp = findDefiningAssign(root, var, throughLeftOuterJoin);
+        ScanField field = assignOp == null ? null : scanFieldOf(assignOp, var);
+        if (field == null || field.byName
+                || !(field.scan.getProjectionFiltrationInfo() instanceof ColumnDatasetProjectionFiltrationInfo)) {
+            return null;
         }
-        if (info instanceof ColumnDatasetProjectionFiltrationInfo) {
-            ((ColumnDatasetProjectionFiltrationInfo) info).setPlaqueRowTest(handle, isMax, new ARecordType(
-                    "plaque_row_test_path", new String[] { fieldName }, new IAType[] { BuiltinType.ANY }, false));
-            ((ColumnDatasetProjectionFiltrationInfo) info).setPlaqueScanFlush(scanFlush);
-            return true;
-        }
-        if (info instanceof ExternalDatasetProjectionFiltrationInfo && byName
-                && DatasetUtil.isIcebergTable(ds.getDataset())) {
-            ((ExternalDatasetProjectionFiltrationInfo) info).setPlaqueScanRowTest(handle, isMax, fieldName);
-            ((ExternalDatasetProjectionFiltrationInfo) info).setPlaqueScanFlush(scanFlush);
-            return true;
-        }
-        return false;
+        return declaredString(((DatasetDataSource) field.scan.getDataSource()).getItemType(), field.name) ? null
+                : field;
+    }
+
+    /**
+     * Whether the dataset type declares the top-level field as a string, nullable or not. A leaf stores only the
+     * first 4 characters of a string column's min and max, so no leaf is skipped on a string column.
+     */
+    static boolean declaredString(IAType itemType, String fieldName) {
+        IAType fieldType = ((ARecordType) itemType).getFieldType(fieldName);
+        return fieldType != null && TypeComputeUtils.getActualType(fieldType).getTypeTag() == ATypeTag.STRING;
     }
 
     /**
@@ -255,8 +302,7 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             return false;
         }
 
-        // Walk the outer side (input 0) to find field name and DataSourceScan
-        return attachPageFilter(joinOp, joinOp.getInputs().get(0), handle, isMax, filteredVar);
+        return attachPageFilter(joinOp, joinOp.getInputs().get(0).getValue(), handle, isMax, filteredVar, false);
     }
 
     private boolean handleTopKSort(Mutable<ILogicalOperator> opRef, IOptimizationContext context)
@@ -309,12 +355,25 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
 
         boolean isMax = true; // DESC Top-K = MAX direction
 
-        boolean result = attachCrossExprPageFilter(orderOp, orderOp.getInputs().get(0), handle, isMax, probeVar,
-                buildHandle, ((Enum<?>) combineOpObj).name(), ((Enum<?>) filterDirObj).name());
+        boolean result = attachCrossExprPageFilter(orderOp, orderOp.getInputs().get(0).getValue(), handle, isMax,
+                probeVar, buildHandle, ((Enum<?>) combineOpObj).name(), ((Enum<?>) filterDirObj).name());
         if (result) {
             orderOp.getAnnotations().put("plaque-topk-page-filter-set", true);
         }
         return result;
+    }
+
+    /** Whether the dataset type declares the top-level field with a type that excludes null and missing. */
+    static boolean neverNullOrMissing(IAType itemType, String fieldName) {
+        if (itemType == null || itemType.getTypeTag() != ATypeTag.OBJECT) {
+            return false;
+        }
+        IAType fieldType = ((ARecordType) itemType).getFieldType(fieldName);
+        if (fieldType == null) {
+            return false;
+        }
+        ATypeTag tag = fieldType.getTypeTag();
+        return tag != ATypeTag.UNION && tag != ATypeTag.ANY && tag != ATypeTag.NULL && tag != ATypeTag.MISSING;
     }
 
     private boolean handleGroupByPageFilter(Mutable<ILogicalOperator> opRef, IOptimizationContext context)
@@ -336,22 +395,41 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             return false;
         }
 
-        // Find field names for both the aggregate and group key columns
-        String aggFieldName = findFieldName(gByOp.getInputs().get(0), filteredVar);
-        String groupFieldName = findFieldName(gByOp.getInputs().get(0), groupKeyVar);
-        System.out.println("PLAQUE_GROUPBY_PAGE_FILTER: handle=" + handle + " aggField=" + aggFieldName + " groupField="
-                + groupFieldName);
-        if (aggFieldName == null || groupFieldName == null) {
+        // Both columns must come from one scan, with nothing in between that needs the rows of a skipped leaf
+        ILogicalOperator root = gByOp.getInputs().get(0).getValue();
+        // Below this GROUP BY come its own sort (not yet merged into it when this rule runs) and, if it has been
+        // split, its local step, which groups by the same key. Neither needs more of a skipped leaf than it does.
+        while (true) {
+            LogicalOperatorTag tag = root.getOperatorTag();
+            if (tag == LogicalOperatorTag.GROUP) {
+                List<Pair<LogicalVariable, Mutable<ILogicalExpression>>> keys =
+                        ((GroupByOperator) root).getGroupByList();
+                ILogicalExpression key = keys.size() == 1 ? keys.get(0).getRight().getValue() : null;
+                if (key == null || key.getExpressionTag() != LogicalExpressionTag.VARIABLE
+                        || !((VariableReferenceExpression) key).getVariableReference().equals(groupKeyVar)) {
+                    return false;
+                }
+            } else if (tag != LogicalOperatorTag.EXCHANGE
+                    && !(tag == LogicalOperatorTag.ORDER && ((OrderOperator) root).getTopK() <= 0)) {
+                break;
+            }
+            root = root.getInputs().get(0).getValue();
+        }
+        ScanField aggField = findColumnScanField(root, filteredVar, false);
+        ScanField groupField = findColumnScanField(root, groupKeyVar, false);
+        if (aggField == null || groupField == null || aggField.scan != groupField.scan) {
             return false;
         }
-
-        DataSourceScanOperator scanOp = findDataSourceScan(gByOp.getInputs().get(0));
-        if (scanOp == null) {
-            return false;
-        }
-
-        IProjectionFiltrationInfo info = scanOp.getProjectionFiltrationInfo();
-        if (!(info instanceof ColumnDatasetProjectionFiltrationInfo)) {
+        String aggFieldName = aggField.name;
+        String groupFieldName = groupField.name;
+        DataSourceScanOperator scanOp = aggField.scan;
+        IAType itemType = ((DatasetDataSource) scanOp.getDataSource()).getItemType();
+        // Rows whose group key is null or missing are not part of the stored min/max of the group column, so a
+        // leaf that looks like one group may also hold rows of the null group. Without a per-leaf null count,
+        // only a field declared as never null or missing is safe.
+        if (!neverNullOrMissing(itemType, groupFieldName)) {
+            System.out.println(
+                    "PLAQUE_GROUPBY_PAGE_FILTER: not set, group field " + groupFieldName + " may be null or missing");
             return false;
         }
 
@@ -360,7 +438,8 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
         ARecordType groupColumnPath = new ARecordType("plaque_groupby_grp_path", new String[] { groupFieldName },
                 new IAType[] { BuiltinType.ANY }, false);
 
-        ColumnDatasetProjectionFiltrationInfo columnInfo = (ColumnDatasetProjectionFiltrationInfo) info;
+        ColumnDatasetProjectionFiltrationInfo columnInfo =
+                (ColumnDatasetProjectionFiltrationInfo) scanOp.getProjectionFiltrationInfo();
         columnInfo.setPlaqueGroupByInfo(handle, isMax, aggColumnPath, groupColumnPath);
         System.out.println("PLAQUE_GROUPBY_PAGE_FILTER: SUCCESS — set on scan for aggField=" + aggFieldName
                 + " groupField=" + groupFieldName);
@@ -369,97 +448,40 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
         return true;
     }
 
-    private boolean attachCrossExprPageFilter(AbstractLogicalOperator annotatedOp, Mutable<ILogicalOperator> walkRef,
+    private boolean attachCrossExprPageFilter(AbstractLogicalOperator annotatedOp, ILogicalOperator root,
             String thresholdHandle, boolean isMax, LogicalVariable probeVar, String buildHandle, String combineOp,
-            String filterDirection) throws AlgebricksException {
-        // For cross-expr, the probeVar is defined in an ASSIGN above the join (e.g., $$68 from l.getField(5))
-        // We need to find the field name for this variable from the Lineitem scan
-        String fieldName = findFieldName(walkRef, probeVar);
-        System.out.println("PLAQUE_CROSSEXPR_PAGE_FILTER: thresholdHandle=" + thresholdHandle + " buildHandle="
-                + buildHandle + " probeVar=" + probeVar + " fieldName=" + fieldName);
-        if (fieldName == null) {
+            String filterDirection) {
+        ScanField field = findColumnScanField(root, probeVar, false);
+        if (field == null) {
             return false;
         }
-
-        // Find the probe-side DataSourceScan (walk through join's input 0)
-        DataSourceScanOperator scanOp = findProbeDataSourceScan(walkRef);
-        System.out
-                .println("PLAQUE_CROSSEXPR_PAGE_FILTER: scanOp=" + (scanOp != null ? scanOp.getDataSource() : "null"));
-        if (scanOp == null) {
-            return false;
-        }
-
-        IProjectionFiltrationInfo info = scanOp.getProjectionFiltrationInfo();
-        if (!(info instanceof ColumnDatasetProjectionFiltrationInfo)) {
-            return false;
-        }
-
-        ARecordType columnPath = new ARecordType("plaque_crossexpr_path", new String[] { fieldName },
+        ARecordType columnPath = new ARecordType("plaque_crossexpr_path", new String[] { field.name },
                 new IAType[] { BuiltinType.ANY }, false);
-
-        ColumnDatasetProjectionFiltrationInfo columnInfo = (ColumnDatasetProjectionFiltrationInfo) info;
+        ColumnDatasetProjectionFiltrationInfo columnInfo =
+                (ColumnDatasetProjectionFiltrationInfo) field.scan.getProjectionFiltrationInfo();
         columnInfo.setPlaqueInfo(thresholdHandle, isMax, columnPath);
         columnInfo.setPlaqueCrossExprInfo(buildHandle, combineOp, filterDirection);
-        System.out.println("PLAQUE_CROSSEXPR_PAGE_FILTER: SUCCESS — set on scan for field=" + fieldName);
+        System.out.println("PLAQUE_CROSSEXPR_PAGE_FILTER: SUCCESS — set on scan for field=" + field.name);
 
         annotatedOp.getAnnotations().put("plaque-page-filter-set", true);
         return true;
     }
 
-    /**
-     * Find the probe-side DataSourceScan by walking through the plan including through joins.
-     * For cross-expr, the probe scan is below the join (input 0 of the join).
-     */
-    private DataSourceScanOperator findProbeDataSourceScan(Mutable<ILogicalOperator> opRef) {
-        ILogicalOperator current = opRef.getValue();
-        while (current != null) {
-            if (current.getOperatorTag() == LogicalOperatorTag.DATASOURCESCAN) {
-                return (DataSourceScanOperator) current;
-            }
-            if (current.getOperatorTag() == LogicalOperatorTag.INNERJOIN
-                    || current.getOperatorTag() == LogicalOperatorTag.LEFTOUTERJOIN) {
-                // For cross-expr, the probe side is input 0 of the join
-                current = current.getInputs().get(0).getValue();
-                continue;
-            }
-            if (current.getInputs().isEmpty()) {
-                return null;
-            }
-            current = current.getInputs().get(0).getValue();
-        }
-        return null;
-    }
-
-    private boolean attachPageFilter(AbstractLogicalOperator annotatedOp, Mutable<ILogicalOperator> walkRef,
-            String handle, boolean isMax, LogicalVariable filteredVar) throws AlgebricksException {
-        if (attachExternalScanFilter(annotatedOp, walkRef.getValue(), handle, isMax, filteredVar)) {
+    private boolean attachPageFilter(AbstractLogicalOperator annotatedOp, ILogicalOperator root, String handle,
+            boolean isMax, LogicalVariable filteredVar, boolean throughLeftOuterJoin) {
+        if (attachExternalScanFilter(annotatedOp, root, handle, isMax, filteredVar)) {
             return true;
         }
-        String fieldName = findFieldName(walkRef, filteredVar);
-        System.out.println("PLAQUE_PAGE_FILTER: handle=" + handle + " isMax=" + isMax + " filteredVar=" + filteredVar
-                + " fieldName=" + fieldName);
-        if (fieldName == null) {
+        ScanField field = findColumnScanField(root, filteredVar, throughLeftOuterJoin);
+        if (field == null) {
             return false;
         }
-
-        DataSourceScanOperator scanOp = findDataSourceScan(walkRef);
-        System.out.println("PLAQUE_PAGE_FILTER: scanOp=" + (scanOp != null ? scanOp.getDataSource() : "null"));
-        if (scanOp == null) {
-            return false;
-        }
-
-        IProjectionFiltrationInfo info = scanOp.getProjectionFiltrationInfo();
-        if (!(info instanceof ColumnDatasetProjectionFiltrationInfo)) {
-            return false;
-        }
-
         ARecordType columnPath =
-                new ARecordType("plaque_path", new String[] { fieldName }, new IAType[] { BuiltinType.ANY }, false);
-
-        ColumnDatasetProjectionFiltrationInfo columnInfo = (ColumnDatasetProjectionFiltrationInfo) info;
-        columnInfo.setPlaqueInfo(handle, isMax, columnPath);
+                new ARecordType("plaque_path", new String[] { field.name }, new IAType[] { BuiltinType.ANY }, false);
+        ((ColumnDatasetProjectionFiltrationInfo) field.scan.getProjectionFiltrationInfo()).setPlaqueInfo(handle, isMax,
+                columnPath);
         System.out.println(
-                "PLAQUE_PAGE_FILTER: SUCCESS — set page filter on scan for field=" + fieldName + " handle=" + handle);
+                "PLAQUE_PAGE_FILTER: SUCCESS — set page filter on scan for field=" + field.name + " handle=" + handle);
 
         annotatedOp.getAnnotations().put("plaque-page-filter-set", true);
         return true;
@@ -589,15 +611,23 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
      * operator learning the threshold does not, so the search stops there.
      */
     private AssignOperator findDefiningAssign(ILogicalOperator op, LogicalVariable var) {
+        return findDefiningAssign(op, var, false);
+    }
+
+    /** With leftJoinOuterSide, the search also continues into the outer (first) input of a left outer join. */
+    private AssignOperator findDefiningAssign(ILogicalOperator op, LogicalVariable var, boolean leftJoinOuterSide) {
         LogicalOperatorTag tag = op.getOperatorTag();
         if (tag == LogicalOperatorTag.ASSIGN && ((AssignOperator) op).getVariables().contains(var)) {
             return (AssignOperator) op;
+        }
+        if (tag == LogicalOperatorTag.LEFTOUTERJOIN && leftJoinOuterSide) {
+            return findDefiningAssign(op.getInputs().get(0).getValue(), var, true);
         }
         if (!isRowWise(tag) && tag != LogicalOperatorTag.INNERJOIN) {
             return null;
         }
         for (Mutable<ILogicalOperator> input : op.getInputs()) {
-            AssignOperator found = findDefiningAssign(input.getValue(), var);
+            AssignOperator found = findDefiningAssign(input.getValue(), var, leftJoinOuterSide);
             if (found != null) {
                 return found;
             }
@@ -608,115 +638,5 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
     private static boolean isRowWise(LogicalOperatorTag tag) {
         return tag == LogicalOperatorTag.ASSIGN || tag == LogicalOperatorTag.SELECT || tag == LogicalOperatorTag.PROJECT
                 || tag == LogicalOperatorTag.EXCHANGE;
-    }
-
-    /**
-     * Walks down the plan to find the ASSIGN that defines filteredVar,
-     * extracts the field name from the field-access-by-index expression.
-     */
-    private String findFieldName(Mutable<ILogicalOperator> opRef, LogicalVariable filteredVar)
-            throws AlgebricksException {
-        ILogicalOperator current = opRef.getValue();
-        while (current != null) {
-            System.out.println("PLAQUE_PAGE_FILTER findFieldName: visiting " + current.getOperatorTag());
-            if (current.getOperatorTag() == LogicalOperatorTag.ASSIGN) {
-                AssignOperator assignOp = (AssignOperator) current;
-                int idx = assignOp.getVariables().indexOf(filteredVar);
-                System.out.println("PLAQUE_PAGE_FILTER findFieldName: ASSIGN vars=" + assignOp.getVariables()
-                        + " looking for " + filteredVar + " idx=" + idx);
-                if (idx >= 0) {
-                    ILogicalExpression expr = assignOp.getExpressions().get(idx).getValue();
-                    System.out.println("PLAQUE_PAGE_FILTER findFieldName: expr=" + expr + " class="
-                            + expr.getClass().getSimpleName());
-                    return extractFieldName(expr, current);
-                }
-            }
-            if (current.getInputs().isEmpty()) {
-                System.out.println("PLAQUE_PAGE_FILTER findFieldName: no more inputs, returning null");
-                return null;
-            }
-            if (current.getOperatorTag() == LogicalOperatorTag.INNERJOIN
-                    || current.getOperatorTag() == LogicalOperatorTag.LEFTOUTERJOIN) {
-                current = current.getInputs().get(0).getValue();
-            } else {
-                current = current.getInputs().get(0).getValue();
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Extracts the field name from a field-access-by-index or field-access-by-name expression.
-     * For field-access-by-index: the second argument is the integer index; we resolve the name
-     * from the record type of the first argument.
-     */
-    private String extractFieldName(ILogicalExpression expr, ILogicalOperator assignOp) throws AlgebricksException {
-        if (!(expr instanceof AbstractFunctionCallExpression)) {
-            System.out.println("PLAQUE_PAGE_FILTER extractFieldName: not a function call, class="
-                    + expr.getClass().getSimpleName());
-            return null;
-        }
-        AbstractFunctionCallExpression funcExpr = (AbstractFunctionCallExpression) expr;
-        System.out.println("PLAQUE_PAGE_FILTER extractFieldName: funcId=" + funcExpr.getFunctionIdentifier());
-
-        if (funcExpr.getFunctionIdentifier().equals(BuiltinFunctions.FIELD_ACCESS_BY_INDEX)) {
-            ILogicalExpression indexExpr = funcExpr.getArguments().get(1).getValue();
-            System.out.println("PLAQUE_PAGE_FILTER extractFieldName: indexExpr class="
-                    + indexExpr.getClass().getSimpleName() + " val=" + indexExpr);
-            if (indexExpr instanceof ConstantExpression) {
-                try {
-                    org.apache.asterix.om.constants.AsterixConstantValue cv =
-                            (org.apache.asterix.om.constants.AsterixConstantValue) ((ConstantExpression) indexExpr)
-                                    .getValue();
-                    int fieldIndex = ((org.apache.asterix.om.base.AInt32) cv.getObject()).getIntegerValue();
-                    System.out.println("PLAQUE_PAGE_FILTER extractFieldName: fieldIndex=" + fieldIndex);
-                    // Walk down to find the DataSourceScan to get the record type
-                    DataSourceScanOperator scanOp =
-                            assignOp.getInputs().isEmpty() ? null : findDataSourceScan(assignOp.getInputs().get(0));
-                    System.out.println("PLAQUE_PAGE_FILTER extractFieldName: scanOp from assign=" + (scanOp != null));
-                    if (scanOp != null) {
-                        org.apache.asterix.metadata.declared.DataSource ds =
-                                (org.apache.asterix.metadata.declared.DataSource) scanOp.getDataSource();
-                        IAType itemType = ds.getItemType();
-                        System.out.println("PLAQUE_PAGE_FILTER extractFieldName: itemType=" + itemType);
-                        if (itemType instanceof ARecordType) {
-                            ARecordType recordType = (ARecordType) itemType;
-                            String[] fieldNames = recordType.getFieldNames();
-                            System.out.println("PLAQUE_PAGE_FILTER extractFieldName: fieldNames="
-                                    + java.util.Arrays.toString(fieldNames));
-                            if (fieldIndex >= 0 && fieldIndex < fieldNames.length) {
-                                System.out.println(
-                                        "PLAQUE_PAGE_FILTER extractFieldName: RESOLVED=" + fieldNames[fieldIndex]);
-                                return fieldNames[fieldIndex];
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    System.out.println("PLAQUE_PAGE_FILTER extractFieldName: EXCEPTION=" + e);
-                }
-            }
-        }
-
-        // Could also handle FIELD_ACCESS_BY_NAME here if needed
-        return null;
-    }
-
-    private DataSourceScanOperator findDataSourceScan(Mutable<ILogicalOperator> opRef) {
-        ILogicalOperator current = opRef.getValue();
-        while (current != null) {
-            if (current.getOperatorTag() == LogicalOperatorTag.DATASOURCESCAN) {
-                return (DataSourceScanOperator) current;
-            }
-            if (current.getOperatorTag() == LogicalOperatorTag.INNERJOIN
-                    || current.getOperatorTag() == LogicalOperatorTag.LEFTOUTERJOIN) {
-                current = current.getInputs().get(0).getValue();
-                continue;
-            }
-            if (current.getInputs().isEmpty()) {
-                return null;
-            }
-            current = current.getInputs().get(0).getValue();
-        }
-        return null;
     }
 }

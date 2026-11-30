@@ -61,6 +61,8 @@ public class HybridHashJoinPOperator extends AbstractHashJoinPOperator {
 
     private final int maxInputBuildSizeInFrames;
     private final double fudgeFactor;
+    private IHashJoinHelperProvider helperProvider;
+    private IHashJoinHelperProvider helperProviderCandidate;
 
     private static final Logger LOGGER = LogManager.getLogger();
 
@@ -94,7 +96,22 @@ public class HybridHashJoinPOperator extends AbstractHashJoinPOperator {
 
     @Override
     public String toString() {
-        return getOperatorTag().toString() + " " + keysLeftBranch + keysRightBranch;
+        return getOperatorTag().toString() + " " + keysLeftBranch + keysRightBranch
+                + (helperProvider == null ? "" : " " + helperProvider);
+    }
+
+    /** A provider that is set only once the plan above the join has been checked. */
+    public void setHelperProviderCandidate(IHashJoinHelperProvider candidate) {
+        this.helperProviderCandidate = candidate;
+    }
+
+    public IHashJoinHelperProvider getHelperProviderCandidate() {
+        return helperProviderCandidate;
+    }
+
+    /** See {@link IHashJoinHelperProvider}. */
+    public void setHelperProvider(IHashJoinHelperProvider helperProvider) {
+        this.helperProvider = helperProvider;
     }
 
     @Override
@@ -138,6 +155,9 @@ public class HybridHashJoinPOperator extends AbstractHashJoinPOperator {
         if (flushProbeOutput != null) {
             ((OptimizedHybridHashJoinOperatorDescriptor) opDesc).setLogProbeFrames(true);
             ((OptimizedHybridHashJoinOperatorDescriptor) opDesc).setFlushProbeOutput((Boolean) flushProbeOutput);
+        }
+        if (helperProvider != null) {
+            ((OptimizedHybridHashJoinOperatorDescriptor) opDesc).setHelperFactory(helperProvider.create(inputSchemas));
         }
         opDesc.setSourceLocation(op.getSourceLocation());
         contributeOpDesc(builder, (AbstractLogicalOperator) op, opDesc);

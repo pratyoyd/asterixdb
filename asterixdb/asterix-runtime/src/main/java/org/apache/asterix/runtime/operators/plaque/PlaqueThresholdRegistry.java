@@ -13,6 +13,7 @@ public final class PlaqueThresholdRegistry {
     private final ConcurrentHashMap<String, PlaqueGroupThresholdState> groupStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PlaqueDistinctState> distinctStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> openFilters = new ConcurrentHashMap<>();
+    private final java.util.Set<String> retiredDistinctStates = ConcurrentHashMap.newKeySet();
 
     private PlaqueThresholdRegistry() {
     }
@@ -67,8 +68,29 @@ public final class PlaqueThresholdRegistry {
     /** Called by an observer at close. Drops the node's seen-set once its last observer has closed. */
     public void releaseDistinctState(JobId jobId, String handle, String nodeId, PlaqueDistinctState state) {
         if (state.observers.decrementAndGet() == 0) {
-            distinctStates.remove(makeKey(jobId, handle) + ":" + nodeId, state);
+            String key = makeKey(jobId, handle) + ":" + nodeId;
+            if (retiredDistinctStates.size() > 10000) {
+                retiredDistinctStates.clear();
+            }
+            retiredDistinctStates.add(key);
+            distinctStates.remove(key, state);
         }
+    }
+
+    /**
+     * The node's set for a message from another node that must not be lost if it arrives before the node's own
+     * operators have opened: created if it is not there yet. Null once the node's last observer has closed, so that
+     * a late message does not bring the set back for good.
+     */
+    public PlaqueDistinctState distinctStateForMessage(JobId jobId, String handle, String nodeId, String kind) {
+        String key = makeKey(jobId, handle) + ":" + nodeId;
+        synchronized (endedJobs) {
+            if (endedJobs.contains(jobId.toString())) {
+                return null;
+            }
+        }
+        return retiredDistinctStates.contains(key) ? null
+                : distinctStates.computeIfAbsent(key, k -> PlaqueDistinctState.create(kind));
     }
 
     /** Values the observers of other nodes have passed; ignored once the job's state is gone. */
@@ -92,6 +114,19 @@ public final class PlaqueThresholdRegistry {
         if (openFilters.compute(jobId.toString(), (k, n) -> n == null || n <= 1 ? null : n - 1) == null) {
             removeJob(jobId);
         }
+    }
+
+    private final java.util.ArrayDeque<String> endedJobs = new java.util.ArrayDeque<>();
+
+    /** The cluster controller's word that the job is over: its state is dropped and no message brings it back. */
+    public void endJob(JobId jobId) {
+        synchronized (endedJobs) {
+            if (endedJobs.size() == 1024) {
+                endedJobs.removeFirst();
+            }
+            endedJobs.addLast(jobId.toString());
+        }
+        removeJob(jobId);
     }
 
     public void removeJob(JobId jobId) {

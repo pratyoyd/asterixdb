@@ -75,6 +75,7 @@ import org.apache.asterix.optimizer.rules.NestGroupByRule;
 import org.apache.asterix.optimizer.rules.NormalizeWritingPathRule;
 import org.apache.asterix.optimizer.rules.PlaqueCrossExprJobGenRule;
 import org.apache.asterix.optimizer.rules.PlaqueGroupByJobGenRule;
+import org.apache.asterix.optimizer.rules.PlaqueHelperJobGenRule;
 import org.apache.asterix.optimizer.rules.PlaquePageFilterRule;
 import org.apache.asterix.optimizer.rules.PlaqueRewriteRule;
 import org.apache.asterix.optimizer.rules.ProtectClusterByPlaceholderRule;
@@ -452,6 +453,7 @@ public final class RuleCollections {
 
         prepareForJobGenRewrites.add(new PlaquePageFilterRule());
         prepareForJobGenRewrites.add(new PlaqueCrossExprJobGenRule());
+        prepareForJobGenRewrites.add(new PlaqueHelperJobGenRule());
         prepareForJobGenRewrites.add(new InsertProjectBeforeUnionRule());
         prepareForJobGenRewrites.add(new AnnotateBtreeScanRule());
         prepareForJobGenRewrites.add(new AnnotateDynamicFilterRule());

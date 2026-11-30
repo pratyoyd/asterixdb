@@ -140,6 +140,7 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
     private final boolean isLeftOuter;
     private final IMissingWriterFactory[] nonMatchWriterFactories;
     private final IBuildSideObserverFactory buildSideObserverFactory;
+    private IHashJoinHelperFactory helperFactory;
     private boolean flushProbeOutput;
     private boolean logProbeFrames;
 
@@ -202,6 +203,11 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
      */
     public void setFlushProbeOutput(boolean flushProbeOutput) {
         this.flushProbeOutput = flushProbeOutput;
+    }
+
+    /** See {@link IHashJoinHelper}. */
+    public void setHelperFactory(IHashJoinHelperFactory helperFactory) {
+        this.helperFactory = helperFactory;
     }
 
     public void setLogProbeFrames(boolean logProbeFrames) {
@@ -329,6 +335,9 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
                     if (buildSideObserverFactory != null) {
                         state.hybridHJ.setBuildSideObserver(buildSideObserverFactory.createObserver(ctx, partition));
                     }
+                    if (helperFactory != null) {
+                        state.hybridHJ.setHelper(helperFactory.create(ctx, partition, nPartitions));
+                    }
 
                     state.hybridHJ.initBuild();
                     if (LOGGER.isTraceEnabled()) {
@@ -446,6 +455,9 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
                     if (flushProbeOutput) {
                         state.hybridHJ.flushProbeOutput(writer);
                     }
+                    if (state.hybridHJ.getHelper() != null) {
+                        state.hybridHJ.getHelper().frameDone();
+                    }
                 }
 
                 @Override
@@ -462,6 +474,10 @@ public class OptimizedHybridHashJoinOperatorDescriptor extends AbstractOperatorD
                     if (logProbeFrames) {
                         LOGGER.warn("PLAQUE_JOIN_PROBE_STATS [job={}, partition={}] framesIn={}, flush={}",
                                 jobletCtx.getJobId(), partition, probeFrames, flushProbeOutput);
+                    }
+                    // the helper only follows the in-memory probing, which is over here
+                    if (state != null && state.hybridHJ != null && state.hybridHJ.getHelper() != null) {
+                        state.hybridHJ.getHelper().close();
                     }
                     if (failed) {
                         try {

@@ -126,6 +126,9 @@ public abstract class AbstractColumnTupleReference implements IColumnTupleIterat
             if (!readColumnPages) {
                 // Page filtered out — skip PK decompression entirely
                 pagePhysicallySkipped = true;
+                // reset() is not called for this leaf: without this, isConsumed() compares against the end index
+                // of the previous leaf and a skipped last leaf with fewer tuples yields empty tuples
+                endIndex = 0;
                 skipMegaLeafNode();
                 numOfSkippedMegaLeafNodes++;
                 totalNumberOfMegaLeafNodes++;

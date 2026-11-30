@@ -64,6 +64,7 @@ public class PlaqueDistinctRowTest implements IPlaqueRowTest {
         PlaqueDistinctState state =
                 PlaqueThresholdRegistry.INSTANCE.getOrCreateDistinctState(ctx.getJobletContext().getJobId(), handle,
                         ctx.getJobletContext().getServiceContext().getNodeId(), kind);
+        state.setScanTestsRows();
         return notSeen(value, state);
     }
 
@@ -74,7 +75,7 @@ public class PlaqueDistinctRowTest implements IPlaqueRowTest {
             value.evaluate(tuple, v);
             byte tag = v.getByteArray()[v.getStartOffset()];
             if (tag != ATypeTag.SERIALIZED_MISSING_TYPE_TAG && tag != ATypeTag.SERIALIZED_NULL_TYPE_TAG
-                    && state.contains(v.getByteArray(), v.getStartOffset(), v.getLength())) {
+                    && state.drops(v.getByteArray(), v.getStartOffset(), v.getLength())) {
                 state.scanRowsDropped.increment();
                 PlaqueRowFilterEvaluatorFactory.keep(result, false);
             } else {

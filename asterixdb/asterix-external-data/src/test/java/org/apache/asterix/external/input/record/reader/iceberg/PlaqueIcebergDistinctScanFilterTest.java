@@ -122,14 +122,14 @@ public class PlaqueIcebergDistinctScanFilterTest {
     public void notInIsSentOnlyAtLevelThreeAndOnlyForANonEmptySetWithinTheLimit() {
         for (String kind : new String[] { PlaqueDistinctState.HASH, PlaqueDistinctState.FLAT,
                 PlaqueDistinctState.ROARING }) {
-            Assert.assertNull("empty set", filter("k", kind, 3).rowGroupFilter());
+            Assert.assertNull("empty set", filter("k", kind, 3).rowGroupFilter(task(0, 1000, 0L)));
             addLongs(kind, 1, 3);
-            Assert.assertNull(filter("k", kind, 2).rowGroupFilter());
-            Expression e = filter("k", kind, 3).rowGroupFilter();
+            Assert.assertNull(filter("k", kind, 2).rowGroupFilter(task(0, 1000, 0L)));
+            Expression e = filter("k", kind, 3).rowGroupFilter(task(0, 1000, 0L));
             Assert.assertEquals(Expression.Operation.NOT_IN, ((UnboundPredicate<?>) e).op());
             Assert.assertEquals("k", ((UnboundPredicate<?>) e).ref().name());
             Assert.assertEquals(3, ((UnboundPredicate<?>) e).literals().size());
-            Assert.assertNull("more values than the limit", filter("k", kind, 3, 2).rowGroupFilter());
+            Assert.assertNull("more values than the limit", filter("k", kind, 3, 2).rowGroupFilter(task(0, 1000, 0L)));
             cleanUp();
         }
     }
@@ -142,10 +142,65 @@ public class PlaqueIcebergDistinctScanFilterTest {
             byte[] b = ByteBuffer.allocate(utf8.length + 1).put(ATypeTag.SERIALIZED_STRING_TYPE_TAG).put(utf8).array();
             state.add(b, 0, b.length);
         }
-        UnboundPredicate<?> e = (UnboundPredicate<?>) filter("s", PlaqueDistinctState.ROARING, 3).rowGroupFilter();
+        UnboundPredicate<?> e =
+                (UnboundPredicate<?>) filter("s", PlaqueDistinctState.ROARING, 3).rowGroupFilter(task(0, 1000, 0L));
         Assert.assertEquals(Expression.Operation.NOT_IN, e.op());
         Assert.assertEquals(2, e.literals().size());
         Assert.assertTrue(e.literals().stream().anyMatch(l -> "MAIL".contentEquals((CharSequence) l.value())));
+    }
+
+    /** Once every copy of the join has reported its build rows dead, the reader may leave an open file. */
+    @Test
+    public void allDeadOnceEveryJoinCopyIsDone() {
+        PlaqueIcebergDistinctScanFilter f = filter("k", PlaqueDistinctState.ROARING, 4);
+        Assert.assertFalse(f.allDead());
+        state(PlaqueDistinctState.ROARING).setPartDone(0, 2, false);
+        Assert.assertFalse(f.allDead());
+        state(PlaqueDistinctState.ROARING).setPartDone(1, 2, false);
+        Assert.assertTrue(f.allDead());
+    }
+
+    /** Dead keys of a join: a file is skipped when no alive build key lies between its bounds. */
+    @Test
+    public void fileWithoutAliveKeyIsSkipped() {
+        PlaqueIcebergDistinctScanFilter f = filter("k", PlaqueDistinctState.ROARING, 4);
+        Assert.assertFalse(f.allSeen(task(2, 39, 0L)));
+        org.roaringbitmap.longlong.Roaring64NavigableMap keys = PlaqueDistinctState.newKeys();
+        keys.addLong(1);
+        keys.addLong(40);
+        state(PlaqueDistinctState.ROARING).setKeysPart(0, 1, keys, false);
+        Assert.assertTrue(f.allSeen(task(2, 39, 0L)));
+        Assert.assertFalse(f.allSeen(task(2, 40, 0L)));
+        Assert.assertFalse("a file with nulls is read", f.allSeen(task(2, 39, 1L)));
+    }
+
+    /** With few alive keys between a file's bounds, the reader gets "key is null or one of those alive keys". */
+    @Test
+    public void rowGroupFilterNamesTheAliveKeysOfTheFile() {
+        PlaqueIcebergDistinctScanFilter f = filter("k", PlaqueDistinctState.ROARING, 4, 2);
+        org.roaringbitmap.longlong.Roaring64NavigableMap keys = PlaqueDistinctState.newKeys();
+        for (long k : new long[] { 1, 40, 41, 5000 }) {
+            keys.addLong(k);
+        }
+        state(PlaqueDistinctState.ROARING).setKeysPart(0, 1, keys, false);
+        Assert.assertNull("three alive keys in the file are over the limit of two, and no key is dead",
+                f.rowGroupFilter(task(0, 1000, 0L)));
+        String two = String.valueOf(f.rowGroupFilter(task(0, 40, 0L)));
+        Assert.assertTrue(two, two.contains("is_null") && two.contains("in (1, 40)"));
+        addLongs(PlaqueDistinctState.ROARING, 41, 41);
+        String filter = String.valueOf(f.rowGroupFilter(task(0, 1000, 0L)));
+        Assert.assertTrue(filter, filter.contains("is_null") && filter.contains("in (1, 40)"));
+        Assert.assertEquals("is_null(ref(name=\"k\"))", String.valueOf(f.rowGroupFilter(task(42, 4999, 0L))));
+    }
+
+    /** A string column has no number bounds: the alive keys are not used for it. */
+    @Test
+    public void aliveKeysAreNotUsedForAStringColumn() {
+        PlaqueIcebergDistinctScanFilter f = filter("s", PlaqueDistinctState.ROARING, 4);
+        org.roaringbitmap.longlong.Roaring64NavigableMap keys = PlaqueDistinctState.newKeys();
+        keys.addLong(1);
+        state(PlaqueDistinctState.ROARING).setKeysPart(0, 1, keys, false);
+        Assert.assertNull(f.rowGroupFilter(task(0, 1000, 0L)));
     }
 
     private static PlaqueDistinctState state(String kind) {

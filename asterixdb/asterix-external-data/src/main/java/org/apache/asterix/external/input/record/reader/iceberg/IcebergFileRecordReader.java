@@ -107,6 +107,7 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     private PlaqueIcebergRowTest plaqueRowTest;
     private int plaqueFilesSkipped;
     private int plaqueFilesFiltered;
+    private int plaqueFilesCut;
     // PLAQUE scan flush: hand on the kept rows before each file after the first is opened (compiler.plaque.scanflush)
     private boolean plaqueScanFlush;
     private Callable<Boolean> earlyFlush;
@@ -260,6 +261,15 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
             }
         }
 
+        // PLAQUE: every build row of the join above is dead, so no further row of this scan is needed. Leave the
+        // open file here; the tasks that follow are skipped one by one below.
+        if (recordsIterator != null && plaqueDistinctFilter != null && plaqueDistinctFilter.allDead()) {
+            if (recordsIterator.hasNext()) {
+                plaqueFilesCut++;
+            }
+            recordsIterator = null;
+        }
+
         // iterator has more records
         if (recordsIterator != null && recordsIterator.hasNext()) {
             return true;
@@ -315,8 +325,8 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         if (plaqueScanFilter != null || plaqueDistinctFilter != null) {
             LOGGER.info(
                     "plaque iceberg scan: {} tasks, {} skipped by file bound, {} read with a row-group filter, "
-                            + "{} rows dropped by dictionary entry",
-                    fileScanTasks.size(), plaqueFilesSkipped, plaqueFilesFiltered,
+                            + "{} left while open, {} rows dropped by dictionary entry",
+                    fileScanTasks.size(), plaqueFilesSkipped, plaqueFilesFiltered, plaqueFilesCut,
                     plaqueDistinctFilter == null ? 0 : plaqueDistinctFilter.rowsDropped());
         }
         Throwable throwable = CleanupUtils.closeSilently(iterable, null);
@@ -377,7 +387,7 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
                 recordsIterator = null;
                 return;
             }
-            Expression notSeen = plaqueDistinctFilter.rowGroupFilter();
+            Expression notSeen = plaqueDistinctFilter.rowGroupFilter(task);
             if (notSeen != null) {
                 plaqueFilesFiltered++;
                 plaqueFilter = plaqueFilter == null ? notSeen : Expressions.and(plaqueFilter, notSeen);

@@ -97,6 +97,7 @@ public class OptimizedHybridHashJoin {
     private int[] probePSizeInTups;
     private IOperatorStats stats = null;
     private IBuildSideObserver buildSideObserver;
+    private IHashJoinHelper helper;
 
     public OptimizedHybridHashJoin(IHyracksJobletContext jobletCtx, int memSizeInFrames, int numOfPartitions,
             String probeRelName, String buildRelName, RecordDescriptor probeRd, RecordDescriptor buildRd,
@@ -147,6 +148,14 @@ public class OptimizedHybridHashJoin {
         this.buildSideObserver = observer;
     }
 
+    public void setHelper(IHashJoinHelper helper) {
+        this.helper = helper;
+    }
+
+    public IHashJoinHelper getHelper() {
+        return helper;
+    }
+
     public void build(ByteBuffer buffer) throws HyracksDataException {
         accessorBuild.reset(buffer);
         int tupleCount = accessorBuild.getTupleCount();
@@ -154,6 +163,9 @@ public class OptimizedHybridHashJoin {
             if (buildPredEval == null || buildPredEval.evaluate(accessorBuild, i)) {
                 if (buildSideObserver != null) {
                     buildSideObserver.observe(accessorBuild, i);
+                }
+                if (helper != null) {
+                    helper.buildRow(accessorBuild, i);
                 }
                 int pid = buildHpc.partition(accessorBuild, i, numOfPartitions);
                 processTupleBuildPhase(i, pid);
@@ -244,6 +256,10 @@ public class OptimizedHybridHashJoin {
         buildHashTable();
         if (buildSideObserver != null) {
             buildSideObserver.publishResult();
+        }
+        if (helper != null) {
+            inMemJoiner.setHelper(helper);
+            helper.buildDone(!isBuildRelAllInMemory());
         }
     }
 

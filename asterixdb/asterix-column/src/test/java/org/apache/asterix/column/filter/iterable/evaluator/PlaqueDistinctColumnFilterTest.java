@@ -22,7 +22,6 @@ import java.nio.ByteBuffer;
 
 import org.apache.asterix.column.filter.FilterAccessorProvider;
 import org.apache.asterix.column.filter.IColumnFilterEvaluator;
-import org.apache.asterix.column.filter.TrueColumnFilterEvaluator;
 import org.apache.asterix.column.filter.range.accessor.ColumnRangeFilterValueAccessor;
 import org.apache.asterix.column.filter.range.accessor.NoOpColumnRangeFilterValueAccessor;
 import org.apache.asterix.column.filter.range.evaluator.PlaqueDistinctColumnFilterEvaluatorFactory;
@@ -93,19 +92,29 @@ public class PlaqueDistinctColumnFilterTest {
         Assert.assertTrue(leaf.evaluate());
     }
 
+    /**
+     * Without a BIGINT range a leaf cannot be judged by its values. It is skipped only when the set drops every row,
+     * which a plain DISTINCT set never does (helper structure: all build rows of the join are dead).
+     */
     @Test
-    public void aPrimaryKeyOrANonBigintColumnGetsNoLeafFilter() throws Exception {
+    public void aPrimaryKeyOrANonBigintColumnIsSkippedOnlyWhenEverythingIsDropped() throws Exception {
+        PlaqueDistinctState state = state();
+        state.add(bigint(7), 0, 9);
         FilterAccessorProvider provider = provider();
         Mockito.when(provider.createRangeFilterValueAccessor(PATH, true))
                 .thenReturn(NoOpColumnRangeFilterValueAccessor.INSTANCE);
         Mockito.when(provider.createRangeFilterValueAccessor(PATH, false))
                 .thenReturn(NoOpColumnRangeFilterValueAccessor.INSTANCE);
-        Assert.assertSame(TrueColumnFilterEvaluator.INSTANCE,
+        IColumnFilterEvaluator primaryKey =
                 new PlaqueDistinctColumnFilterEvaluatorFactory(HANDLE, PlaqueDistinctState.ROARING, PATH)
-                        .create(provider));
-        Assert.assertSame(TrueColumnFilterEvaluator.INSTANCE,
-                leafFilter(new ColumnRangeFilterValueAccessor(3, ATypeTag.STRING, true),
-                        new ColumnRangeFilterValueAccessor(3, ATypeTag.STRING, false)));
+                        .create(provider);
+        IColumnFilterEvaluator stringColumn = leafFilter(new ColumnRangeFilterValueAccessor(3, ATypeTag.STRING, true),
+                new ColumnRangeFilterValueAccessor(3, ATypeTag.STRING, false));
+        Assert.assertTrue(primaryKey.evaluate());
+        Assert.assertTrue(stringColumn.evaluate());
+        state.setPartDone(0, 1, false);
+        Assert.assertFalse(primaryKey.evaluate());
+        Assert.assertFalse(stringColumn.evaluate());
     }
 
     @Test
@@ -128,6 +137,27 @@ public class PlaqueDistinctColumnFilterTest {
 
         state.add(bigint(8), 0, 9);
         Assert.assertFalse("seen later", test(notSeen, current, bigint(8)));
+    }
+
+    /** Dead keys of a join: a leaf is skipped when no alive build key lies between its bounds. */
+    @Test
+    public void aLeafWithoutAliveKeyIsSkipped() throws Exception {
+        ColumnRangeFilterValueAccessor min = new ColumnRangeFilterValueAccessor(3, ATypeTag.BIGINT, true);
+        ColumnRangeFilterValueAccessor max = new ColumnRangeFilterValueAccessor(3, ATypeTag.BIGINT, false);
+        IColumnFilterEvaluator leaf = leafFilter(min, max);
+        PlaqueDistinctState state = state();
+        org.roaringbitmap.longlong.Roaring64NavigableMap keys = PlaqueDistinctState.newKeys();
+        keys.addLong(1);
+        keys.addLong(40);
+        min.setNormalizedValue(2);
+        max.setNormalizedValue(39);
+        Assert.assertTrue("the build keys are not known yet", leaf.evaluate());
+        state.setKeysPart(0, 1, keys, false);
+        Assert.assertFalse("no build key from 2 to 39", leaf.evaluate());
+        max.setNormalizedValue(40);
+        Assert.assertTrue("40 is alive", leaf.evaluate());
+        state.add(bigint(40), 0, 9);
+        Assert.assertFalse("40 is dead", leaf.evaluate());
     }
 
     private static boolean test(IScalarEvaluator notSeen, byte[][] current, byte[] value) throws Exception {

@@ -61,6 +61,8 @@ public class InMemoryHashJoin {
     // To release frames
     private final ISimpleFrameBufferManager bufferManager;
     private final boolean isTableCapacityNotZero;
+    private IHashJoinHelper helper;
+    private boolean helperChecksDead;
 
     private static final Logger LOGGER = LogManager.getLogger();
 
@@ -157,6 +159,12 @@ public class InMemoryHashJoin {
         tpComparator = comparator;
     }
 
+    /** See {@link IHashJoinHelper}. Without one the join behaves as it always did. */
+    void setHelper(IHashJoinHelper helper) {
+        this.helper = helper;
+        this.helperChecksDead = helper != null && helper.checksDead();
+    }
+
     /**
      * Reads the given tuple from the probe side and joins it with tuples from the build side.
      * This method assumes that the accessorProbe is already set to the current probe frame.
@@ -174,7 +182,10 @@ public class InMemoryHashJoin {
                 int c = tpComparator.compare(accessorProbe, tid, accessorBuild, tIndex);
                 if (c == 0) {
                     matchFound = true;
-                    appendToResult(tid, tIndex, writer);
+                    // a probe row whose matches are all dead produces nothing, also in a left outer join
+                    if (!helperChecksDead || !helper.isDead(accessorBuild, tIndex)) {
+                        appendToResult(tid, tIndex, writer);
+                    }
                 }
             }
         }
@@ -183,6 +194,31 @@ public class InMemoryHashJoin {
                     missingTupleBuild.getFieldEndOffsets(), missingTupleBuild.getByteArray(), 0,
                     missingTupleBuild.getSize());
         }
+        if (helper != null) {
+            helper.joined(accessorProbe, tid, matchFound);
+            if (helper.wantsWalk()) {
+                walk();
+            }
+        }
+    }
+
+    /** Shows the helper every build row, one hash table slot after the other. */
+    private void walk() throws HyracksDataException {
+        int slots = table.getTableSize();
+        for (int entry = 0; entry < slots; entry++) {
+            int tupleCount = table.getTupleCount(entry);
+            if (tupleCount <= 0) {
+                continue;
+            }
+            helper.walkSlotBegin();
+            for (int i = 0; i < tupleCount; i++) {
+                table.getTuplePointer(entry, i, storedTuplePointer);
+                accessorBuild.reset(buffers.get(storedTuplePointer.getFrameIndex()));
+                helper.walkRow(accessorBuild, storedTuplePointer.getTupleIndex());
+            }
+            helper.walkSlotEnd();
+        }
+        helper.walkDone();
     }
 
     public void join(ByteBuffer buffer, IFrameWriter writer) throws HyracksDataException {

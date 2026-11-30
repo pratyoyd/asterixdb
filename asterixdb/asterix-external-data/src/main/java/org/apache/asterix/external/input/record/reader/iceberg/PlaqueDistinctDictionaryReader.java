@@ -159,7 +159,7 @@ final class PlaqueDistinctDictionaryReader extends ParquetValueReaders.Primitive
         } else if (e.seen || rows - e.checkedAt < RECHECK_ROWS) {
             return e;
         }
-        e.seen = state.contains(e.key, 0, e.key.length);
+        e.seen = state.drops(e.key, 0, e.key.length);
         e.checkedAt = rows;
         return e;
     }

@@ -169,6 +169,9 @@ public class PlaqueCrossExprColumnFilterEvaluatorFactory implements IColumnRange
                 case SUBTRACT:
                     bound = t - c;
                     break;
+                case REVERSE_SUBTRACT:
+                    bound = c - t;
+                    break;
                 case MULTIPLY:
                     bound = t * c;
                     break;

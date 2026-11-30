@@ -81,6 +81,8 @@ final class PlaqueIcebergDistinctScanFilter {
                 Integer.parseInt(configuration.get(IcebergOptions.PLAQUE_DISTINCT_NOTINMAX)));
     }
 
+    static final int ALIVE_IN_MAX = 200;
+
     /** The file's lower or upper bound for a long column, or {@code null} if the manifest has none. */
     static Long longBound(DataFile file, Types.NestedField field, boolean upper) {
         if (field.type().typeId() != Type.TypeID.LONG) {
@@ -97,12 +99,29 @@ final class PlaqueIcebergDistinctScanFilter {
         Long lower = longBound(file, field, false);
         Long upper = longBound(file, field, true);
         Long nulls = file.nullValueCounts() == null ? null : file.nullValueCounts().get(field.fieldId());
-        return level >= 2 && lower != null && upper != null && nulls != null && nulls == 0
-                && state.containsRange(lower, upper);
+        // allDead: the set stands for the dead keys of a join whose build rows are all dead; no row is needed
+        return state.allDead() || level >= 2 && lower != null && upper != null && nulls != null && nulls == 0
+                && state.dropsRange(lower, upper);
+    }
+
+    /** Whether the set stands for a join whose build rows are all dead: no further row of the scan is needed. */
+    boolean allDead() {
+        return state.allDead();
     }
 
     /** {@code column NOT IN (seen values)}, or {@code null} if there is nothing usable to send. */
-    Expression rowGroupFilter() {
+    Expression rowGroupFilter(FileScanTask task) {
+        // dead keys of a join: with few alive keys between the file's bounds, only a row group that can hold one of
+        // them is read. Iceberg compares a list with a row group's smallest and largest value only up to
+        // ALIVE_IN_MAX values.
+        Long lower = longBound(task.file(), field, false);
+        Long upper = longBound(task.file(), field, true);
+        List<Object> alive = level >= 3 && lower != null && upper != null
+                ? state.aliveValues(lower, upper, Math.min(notInMax, ALIVE_IN_MAX)) : null;
+        if (alive != null) {
+            return alive.isEmpty() ? Expressions.isNull(field.name())
+                    : Expressions.or(Expressions.isNull(field.name()), Expressions.in(field.name(), alive));
+        }
         List<Object> values = level >= 3 ? state.values(notInMax) : null;
         return values == null || values.isEmpty() ? null : Expressions.notIn(field.name(), values);
     }

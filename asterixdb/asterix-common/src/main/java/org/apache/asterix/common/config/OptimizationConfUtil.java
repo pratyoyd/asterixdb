@@ -202,6 +202,17 @@ public class OptimizationConfUtil {
         physOptConf.setPlaqueDistinctLevel(plaqueDistinctLevel);
         physOptConf.setPlaqueDistinctNotInMax(plaqueDistinctNotInMax);
         physOptConf.setPlaqueDistinctFlush(plaqueDistinctFlush);
+        physOptConf.setPlaqueHelper(getString(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_HELPER_KEY,
+                AlgebricksConfig.PLAQUE_HELPER_DEFAULT));
+        physOptConf.setPlaqueHelperWalk(getInt(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_HELPER_WALK_KEY,
+                AlgebricksConfig.PLAQUE_HELPER_WALK_DEFAULT));
+        physOptConf.setPlaqueHelperMaxKeys(getInt(querySpecificConfig,
+                CompilerProperties.COMPILER_PLAQUE_HELPER_MAXKEYS_KEY, AlgebricksConfig.PLAQUE_HELPER_MAXKEYS_DEFAULT));
+        physOptConf.setPlaqueHelperMaxList(getInt(querySpecificConfig,
+                CompilerProperties.COMPILER_PLAQUE_HELPER_MAXLIST_KEY, AlgebricksConfig.PLAQUE_HELPER_MAXLIST_DEFAULT));
+        physOptConf.setPlaqueHelperBloomBits(
+                getInt(querySpecificConfig, CompilerProperties.COMPILER_PLAQUE_HELPER_BLOOMBITS_KEY,
+                        AlgebricksConfig.PLAQUE_HELPER_BLOOMBITS_DEFAULT));
 
         // We should have already validated the parameter names at this point...
         Set<String> filteredParameterNames = new HashSet<>(parameterNames);

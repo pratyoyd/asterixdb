@@ -80,4 +80,10 @@ public class AlgebricksConfig {
     public static final int PLAQUE_DISTINCT_LEVEL_DEFAULT = 4;
     public static final int PLAQUE_DISTINCT_NOTINMAX_DEFAULT = 10_000;
     public static final String PLAQUE_DISTINCT_FLUSH_DEFAULT = "fj";
+    // helper structure: off | j | b | c1 | c2
+    public static final String PLAQUE_HELPER_DEFAULT = "off";
+    public static final int PLAQUE_HELPER_WALK_DEFAULT = 1000;
+    public static final int PLAQUE_HELPER_MAXKEYS_DEFAULT = 0;
+    public static final int PLAQUE_HELPER_MAXLIST_DEFAULT = 4_000_000;
+    public static final int PLAQUE_HELPER_BLOOMBITS_DEFAULT = 10;
 }

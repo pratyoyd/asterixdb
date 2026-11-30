@@ -101,17 +101,12 @@ public class PlaqueGroupFilterRuntimeFactory implements IPushRuntimeFactory {
                 int aStart = tRef.getFieldStart(aggColumnIdx);
                 int aLen = tRef.getFieldLength(aggColumnIdx);
 
-                // Filter out null/missing GROUP KEYs — they can't contribute to any group
+                // A null or missing group key is a group of its own in SQL++; it is tested against the best
+                // value of that group like any other key
                 if (gLen <= 0) {
                     nullPassedTuples++;
-                    filteredTuples++;
-                    continue;
-                }
-                byte gTag = gData[gStart];
-                if (gTag == ATypeTag.SERIALIZED_NULL_TYPE_TAG || gTag == ATypeTag.SERIALIZED_MISSING_TYPE_TAG
-                        || gTag == ATypeTag.SERIALIZED_SYSTEM_NULL_TYPE_TAG) {
-                    nullPassedTuples++;
-                    filteredTuples++;
+                    passedTuples++;
+                    appendTupleToFrame(t);
                     continue;
                 }
 

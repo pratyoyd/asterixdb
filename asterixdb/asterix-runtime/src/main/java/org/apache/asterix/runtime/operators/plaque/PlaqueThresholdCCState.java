@@ -50,6 +50,11 @@ public final class PlaqueThresholdCCState {
      * @return the values that were not in it yet, or {@code null} if there are none
      */
     public PlaqueDistinctState.Delta updateDistinct(JobId jobId, String handle, PlaqueDistinctState.Delta delta) {
+        synchronized (ended) {
+            if (ended.contains(jobId.toString())) {
+                return new PlaqueDistinctState.Delta(); // a helper closed by the job's end reports after it
+            }
+        }
         DistinctEntry entry = distinctEntries.computeIfAbsent(makeKey(jobId, handle), k -> new DistinctEntry());
         PlaqueDistinctState.Delta fresh = new PlaqueDistinctState.Delta();
         synchronized (entry) {
@@ -128,7 +133,42 @@ public final class PlaqueThresholdCCState {
         }
     }
 
+    /** What to do when a job ends, for jobs with a helper structure; see PlaqueHelperUpdateMessage. */
+    private final ConcurrentHashMap<String, Runnable> atJobEnd = new ConcurrentHashMap<>();
+    /** The jobs that ended last: a helper message that arrives after its job's end must not be passed on. */
+    private final java.util.ArrayDeque<String> ended = new java.util.ArrayDeque<>();
+    private static final int ENDED_MAX = 1024;
+
+    /**
+     * @return false if the job is over, and the caller must drop its message; otherwise action will run when the
+     *         job ends (the first action given for a job is the one kept)
+     */
+    public boolean atJobEnd(JobId jobId, Runnable action) {
+        synchronized (ended) {
+            if (ended.contains(jobId.toString())) {
+                return false;
+            }
+            atJobEnd.putIfAbsent(jobId.toString(), action);
+            return true;
+        }
+    }
+
     public void removeJob(JobId jobId) {
+        Runnable action;
+        synchronized (ended) {
+            if (ended.size() == ENDED_MAX) {
+                ended.removeFirst();
+            }
+            ended.addLast(jobId.toString());
+            action = atJobEnd.remove(jobId.toString());
+        }
+        if (action != null) {
+            try {
+                action.run();
+            } catch (RuntimeException e) {
+                // the nodes keep the job's sets; the cleanup below must still run
+            }
+        }
         String prefix = jobId.toString() + ":";
         entries.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
         groupEntries.entrySet().removeIf(e -> e.getKey().startsWith(prefix));
