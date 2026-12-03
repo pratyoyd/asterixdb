@@ -16,11 +16,13 @@ import org.apache.hyracks.util.string.UTF8StringUtil;
  * Best value per group for the PLAQUE GROUP BY MIN/MAX filter: one store per query and node, written by the
  * group-aware aggregate, read by the row filter (every row) and the page filter (every leaf).
  *
- * Two forms. Slots ({@link PlaqueGroupSlots}) while every key is a whole number of one type, every best value has
- * one number type, and the key range fits the memory limit; otherwise a table of key bytes to best-value bytes.
- * The store starts as slots if the first key and value allow it and moves to the table, keeping every bound, when
- * a later key or value does not. The table stores new groups only while it is within the memory limit; groups it
- * holds keep their bounds and keep filtering. The store never switches the filter off.
+ * Two forms. Slots while every key is a whole number of one type, every best value has one number type
+ * ({@link PlaqueGroupSlots}) or is a string ({@link PlaqueGroupStringSlots}), and the slots fit the memory limit;
+ * otherwise a table of key bytes to best-value bytes.
+ * The store starts as slots if the first key and value allow it and moves to the table when a later key or value
+ * does not; the move keeps the bounds that fit the table's memory limit. The table, and the string slots, store
+ * new groups only while within the memory limit; groups they hold keep their bounds and keep filtering. The store
+ * never switches the filter off.
  *
  * A bound is always a value its group really has and it only gets better, so a reader that sees an older bound, or
  * misses one, drops fewer rows but never a wrong one.
@@ -44,6 +46,8 @@ public class PlaqueGroupThresholdState {
 
     // slot form: keyTag and valueTag are written before slots is published and do not change while it is set
     private volatile PlaqueGroupSlots slots;
+    // slot form for string best values (valueTag is STRING); never set together with slots
+    private volatile PlaqueGroupStringSlots stringSlots;
     private ATypeTag keyTag;
     private ATypeTag valueTag;
 
@@ -120,6 +124,17 @@ public class PlaqueGroupThresholdState {
                 return;
             }
         }
+        PlaqueGroupStringSlots ss = stringSlots;
+        if (ss != null && typeOf(groupKey, gStart, gLen) == keyTag
+                && typeOf(aggValue, aStart, aLen) == ATypeTag.STRING) {
+            int i = ss.index(normalize(groupKey, gStart, gLen));
+            if (i >= 0) {
+                if (!ss.offer(i, aggValue, aStart, aLen, memoryLimit)) {
+                    refusedOffers.increment(); // at the memory limit: stored groups keep their bounds
+                }
+                return;
+            }
+        }
         synchronized (this) {
             updateLocked(groupKey, gStart, gLen, aggValue, aStart, aLen);
         }
@@ -131,12 +146,17 @@ public class PlaqueGroupThresholdState {
             ATypeTag kTag = typeOf(groupKey, gStart, gLen);
             ATypeTag vTag = typeOf(aggValue, aStart, aLen);
             long key = normalize(groupKey, gStart, gLen);
-            if (slots == null) {
+            if (slots == null && stringSlots == null) {
                 // first bound of the query
-                int first = (int) Math.min(FIRST_SLOTS, maxSlots());
+                boolean strings = vTag == ATypeTag.STRING;
+                int first = (int) Math.min(FIRST_SLOTS, strings ? maxStringSlots() : maxSlots());
                 if (!isWholeNumber(kTag) || normalizableType(groupKey, gStart, gLen) == null) {
                     moveToTable("key type " + kTag);
-                } else if (!isSlotValue(vTag) || normalizableType(aggValue, aStart, aLen) == null) {
+                } else if (strings && first >= 1) {
+                    keyTag = kTag;
+                    valueTag = vTag;
+                    stringSlots = new PlaqueGroupStringSlots(clampBase(key, first), first, isMax);
+                } else if (!strings && (!isSlotValue(vTag) || normalizableType(aggValue, aStart, aLen) == null)) {
                     moveToTable("value type " + vTag);
                 } else if (first < 1) {
                     moveToTable("memory limit");
@@ -149,12 +169,20 @@ public class PlaqueGroupThresholdState {
                 moveToTable("second key type " + kTag);
             } else if (vTag != valueTag) {
                 moveToTable("second value type " + vTag);
-            } else if (slots.index(key) < 0 && !grow(key)) {
+            } else if (slots != null ? slots.index(key) < 0 && !grow(key)
+                    : stringSlots.index(key) < 0 && !growStrings(key)) {
                 moveToTable("key range");
             }
-            if (!table) {
+            if (!table && slots != null) {
                 PlaqueGroupSlots s = slots;
                 s.offer(s.index(key), normalize(aggValue, aStart, aLen));
+                return;
+            }
+            if (!table) {
+                PlaqueGroupStringSlots ss = stringSlots;
+                if (!ss.offer(ss.index(key), aggValue, aStart, aLen, memoryLimit)) {
+                    refusedOffers.increment();
+                }
                 return;
             }
         }
@@ -171,39 +199,70 @@ public class PlaqueGroupThresholdState {
         return Math.min(memoryLimit * 8 / 66, Integer.MAX_VALUE - 64);
     }
 
+    private long maxStringSlots() {
+        // a reference per slot and its share of the summaries; half the limit is left for the strings themselves
+        return Math.min(memoryLimit / 18, Integer.MAX_VALUE - 64);
+    }
+
     /** Widens the slot range to hold {@code key}; false if the range would exceed the memory limit. */
     private boolean grow(long key) {
         PlaqueGroupSlots old = slots;
-        long lo = Math.min(old.base, key);
-        long hi = Math.max(old.base + old.size - 1, key);
-        long needed = hi - lo + 1;
-        long max = maxSlots();
-        if (needed <= 0 || needed > max) {
-            return false; // overflowed or too wide
+        long[] range = grownRange(old.base, old.size, key, maxSlots());
+        if (range == null) {
+            return false;
         }
-        int size = (int) Math.min(Math.max(needed, 2L * old.size), max);
-        // the free slots go to the side the range grew towards
-        long below = hi - size + 1;
-        long base = key < old.base && below <= lo ? below : clampBase(lo, size);
-        PlaqueGroupSlots grown = new PlaqueGroupSlots(base, size, isMax, valueTag == ATypeTag.DOUBLE);
+        PlaqueGroupSlots grown = new PlaqueGroupSlots(range[0], (int) range[1], isMax, valueTag == ATypeTag.DOUBLE);
         old.copyTo(grown);
         slots = grown;
         return true;
+    }
+
+    /** {@link #grow} for the string slots. */
+    private boolean growStrings(long key) {
+        PlaqueGroupStringSlots old = stringSlots;
+        long[] range = grownRange(old.base, old.size, key, maxStringSlots());
+        if (range == null) {
+            return false;
+        }
+        PlaqueGroupStringSlots grown = new PlaqueGroupStringSlots(range[0], (int) range[1], isMax);
+        old.copyTo(grown);
+        stringSlots = grown;
+        return true;
+    }
+
+    /** Base and size of a slot range widened to hold {@code key}, or null if it would exceed {@code max} slots. */
+    private static long[] grownRange(long oldBase, int oldSize, long key, long max) {
+        long lo = Math.min(oldBase, key);
+        long hi = Math.max(oldBase + oldSize - 1, key);
+        long needed = hi - lo + 1;
+        if (needed <= 0 || needed > max) {
+            return null; // overflowed or too wide
+        }
+        int size = (int) Math.min(Math.max(needed, 2L * oldSize), max);
+        // the free slots go to the side the range grew towards
+        long below = hi - size + 1;
+        return new long[] { key < oldBase && below <= lo ? below : clampBase(lo, size), size };
     }
 
     /** Writes every slot's bound into the table and switches to it. Under the lock. */
     private void moveToTable(String reason) throws HyracksDataException {
         moveReason = reason;
         PlaqueGroupSlots s = slots;
+        PlaqueGroupStringSlots ss = stringSlots;
         table = true;
         slots = null;
-        if (s == null) {
-            return;
-        }
-        for (int i = 0; i < s.size; i++) {
+        stringSlots = null;
+        for (int i = 0; s != null && i < s.size; i++) {
             if (s.has(i)) {
                 byte[] k = encode(keyTag, s.base + i);
                 byte[] v = encode(valueTag, s.bound(i));
+                tableUpdate(k, 0, k.length, v, 0, v.length);
+            }
+        }
+        for (int i = 0; ss != null && i < ss.size; i++) {
+            byte[] v = ss.bound(i);
+            if (v != null) {
+                byte[] k = encode(keyTag, ss.base + i);
                 tableUpdate(k, 0, k.length, v, 0, v.length);
             }
         }
@@ -287,6 +346,21 @@ public class PlaqueGroupThresholdState {
             }
             return s.better(normalize(aggValue, aStart, aLen), s.bound(i)) ? PASS_BETTER : DROP;
         }
+        PlaqueGroupStringSlots ss = stringSlots;
+        if (ss != null) {
+            if (typeOf(groupKey, gStart, gLen) != keyTag) {
+                return PASS_NO_BOUND;
+            }
+            int i = ss.index(normalize(groupKey, gStart, gLen));
+            byte[] bound = i < 0 ? null : ss.bound(i);
+            if (bound == null) {
+                return PASS_NO_BOUND;
+            }
+            if (typeOf(aggValue, aStart, aLen) != ATypeTag.STRING) {
+                return PASS_BETTER; // not comparable with a string; the aggregate moves the store to the table
+            }
+            return ss.better(aggValue, aStart, bound) ? PASS_BETTER : DROP;
+        }
         if (!table) {
             return PASS_NO_BOUND;
         }
@@ -343,9 +417,10 @@ public class PlaqueGroupThresholdState {
         return isMax;
     }
 
-    /** "slots", "table", "empty" or "discard". */
+    /** "slots", "string-slots", "table", "empty" or "discard". */
     public String form() {
-        return discard ? "discard" : slots != null ? "slots" : table ? "table" : "empty";
+        return discard ? "discard"
+                : slots != null ? "slots" : stringSlots != null ? "string-slots" : table ? "table" : "empty";
     }
 
     public long refusedOffers() {
@@ -366,6 +441,21 @@ public class PlaqueGroupThresholdState {
         int hi = s.index(hiKey);
         long[] out = new long[1];
         return lo < 0 || hi < 0 || !s.weakest(lo, hi, out) ? null : out[0];
+    }
+
+    /**
+     * {@link #weakestInRange} for string best values: the weakest bound as a serialized string value (type tag, then
+     * the string), if the store is in string slot form, the range lies inside its slots and every key in it has a
+     * bound; else null. Used by the file test by key range.
+     */
+    public byte[] weakestStringInRange(long loKey, long hiKey) {
+        PlaqueGroupStringSlots ss = stringSlots;
+        if (ss == null || loKey > hiKey) {
+            return null;
+        }
+        int lo = ss.index(loKey);
+        int hi = ss.index(hiKey);
+        return lo < 0 || hi < 0 ? null : ss.weakest(lo, hi);
     }
 
     /** Called by the page filter for every leaf it is asked about. */
@@ -396,9 +486,11 @@ public class PlaqueGroupThresholdState {
     /** One line of counters, printed when the store is dropped. */
     public synchronized String statsLine() {
         PlaqueGroupSlots s = slots;
-        int groups = s != null ? s.count() : groupThresholds.size();
-        String range = s != null ? "[" + s.base + "," + (s.base + s.size - 1) + "]" : "-";
-        long bytes = s != null ? s.bytes() : tableBytes;
+        PlaqueGroupStringSlots ss = stringSlots;
+        int groups = s != null ? s.count() : ss != null ? ss.count() : groupThresholds.size();
+        String range = s != null ? "[" + s.base + "," + (s.base + s.size - 1) + "]"
+                : ss != null ? "[" + ss.base + "," + (ss.base + ss.size - 1) + "]" : "-";
+        long bytes = s != null ? s.bytes() : ss != null ? ss.bytes() : tableBytes;
         return "form=" + form() + ", moveReason=" + (moveReason.isEmpty() ? "-" : moveReason) + ", slotsRange=" + range
                 + ", groupsWithBound=" + groups + ", bytesUsed=" + bytes + ", memoryLimit=" + memoryLimit
                 + ", refusedOffers=" + refusedOffers.sum() + ", updates=" + updates.sum() + ", pagesEvaluated="

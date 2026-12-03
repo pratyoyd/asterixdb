@@ -108,6 +108,8 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     private PlaqueIcebergRowTest plaqueRowTest;
     private int plaqueFilesSkipped;
     private int plaqueFilesFiltered;
+    // files whose string bound, or the advancing bound, the two sort orders disagree on: read in full
+    private int plaqueFilesOrderUnsafe;
     private int plaqueFilesCut;
     // PLAQUE scan flush: hand on the kept rows before each file after the first is opened (compiler.plaque.scanflush)
     private boolean plaqueScanFlush;
@@ -330,9 +332,10 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         if (plaqueScanFilter != null || plaqueDistinctFilter != null || plaqueGroupScanFilter != null) {
             LOGGER.info(
                     "plaque iceberg scan: {} tasks, {} skipped by file bound, {} read with a row-group filter, "
-                            + "{} left while open, {} rows dropped by dictionary entry",
+                            + "{} left while open, {} rows dropped by dictionary entry, "
+                            + "{} read in full for a character at or above U+D800",
                     fileScanTasks.size(), plaqueFilesSkipped, plaqueFilesFiltered, plaqueFilesCut,
-                    plaqueDistinctFilter == null ? 0 : plaqueDistinctFilter.rowsDropped());
+                    plaqueDistinctFilter == null ? 0 : plaqueDistinctFilter.rowsDropped(), plaqueFilesOrderUnsafe);
         }
         Throwable throwable = CleanupUtils.closeSilently(iterable, null);
         throwable = CleanupUtils.closeSilently(tableFileIo, throwable);
@@ -370,13 +373,19 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         FileScanTask task = fileScanTasks.get(nextTaskIndex++);
         Expression plaqueFilter = null;
         if (plaqueScanFilter != null) {
-            Number threshold = plaqueScanFilter.threshold();
-            Number bound = threshold == null ? null : plaqueScanFilter.bound(task);
+            Object threshold = plaqueScanFilter.threshold();
+            Object bound = threshold == null ? null : plaqueScanFilter.bound(task);
+            // a string the two sort orders disagree on: no file skip and no row-group filter for this file
+            boolean unsafe = bound != null && PlaqueIcebergScanFilter.orderUnsafe(bound, threshold);
             boolean skip = bound != null && plaqueScanFilter.cannotBeat(bound, threshold);
             LOGGER.info("plaque iceberg task {} of {}: advancing bound {}, file bound {}, {}", nextTaskIndex,
                     fileScanTasks.size(), threshold, bound,
-                    skip ? "skipped" : bound != null ? "read with a row-group filter" : "read in full");
-            if (bound != null) {
+                    skip ? "skipped"
+                            : unsafe ? "read in full: character at or above U+D800"
+                                    : bound != null ? "read with a row-group filter" : "read in full");
+            if (unsafe) {
+                plaqueFilesOrderUnsafe++;
+            } else if (bound != null) {
                 if (skip) {
                     plaqueFilesSkipped++;
                     recordsIterator = null;
@@ -387,13 +396,18 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
             }
         }
         if (plaqueGroupScanFilter != null) {
-            Number bound = plaqueGroupScanFilter.valueBound(task);
-            Number weakest = bound == null ? null : plaqueGroupScanFilter.weakest(task);
+            Object bound = plaqueGroupScanFilter.valueBound(task);
+            Object weakest = bound == null ? null : plaqueGroupScanFilter.weakest(task);
+            boolean unsafe = weakest != null && PlaqueIcebergScanFilter.orderUnsafe(bound, weakest);
             boolean skip = weakest != null && plaqueGroupScanFilter.cannotBeat(bound, weakest);
             LOGGER.info("plaque iceberg group task {} of {}: weakest bound of its key range {}, file bound {}, {}",
                     nextTaskIndex, fileScanTasks.size(), weakest, bound,
-                    skip ? "skipped" : weakest != null ? "read with a row-group filter" : "read in full");
-            if (weakest != null) {
+                    skip ? "skipped"
+                            : unsafe ? "read in full: character at or above U+D800"
+                                    : weakest != null ? "read with a row-group filter" : "read in full");
+            if (unsafe) {
+                plaqueFilesOrderUnsafe++;
+            } else if (weakest != null) {
                 if (skip) {
                     plaqueFilesSkipped++;
                     recordsIterator = null;

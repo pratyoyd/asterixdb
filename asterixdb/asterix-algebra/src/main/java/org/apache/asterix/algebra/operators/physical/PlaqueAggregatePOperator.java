@@ -51,6 +51,18 @@ public class PlaqueAggregatePOperator extends AggregatePOperator {
 
         for (int i = 0; i < aggFactories.length; i++) {
             AggregateFunctionCallExpression aggFun = (AggregateFunctionCallExpression) expressions.get(i).getValue();
+            if (i > 0) {
+                // the rule attaches only when every expression repeats the first (MIN(x), MIN(x)): the first one
+                // learns the best value, the repeats are plain aggregates so the best value is not reported twice.
+                // Any other aggregate here would see rows the filter removed, so it is refused, not computed.
+                if (!aggFun.equals(expressions.get(0).getValue())) {
+                    throw new AlgebricksException("PLAQUE aggregate " + handle + " has an expression that differs from "
+                            + "its first one: " + aggFun);
+                }
+                aggFactories[i] = exprProvider.createAggregateFunctionFactory(aggFun,
+                        context.getTypeEnvironment(inputOp), inputSchemas, context);
+                continue;
+            }
 
             FunctionIdentifier fid = aggFun.getFunctionIdentifier();
             boolean isMin = fid.equals(BuiltinFunctions.LOCAL_SQL_MIN);

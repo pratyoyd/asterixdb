@@ -114,7 +114,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             return false;
         }
 
-        if (aggOp.getExpressions().size() != 1) {
+        if (!allSameAggregate(aggOp.getExpressions())) {
             return false;
         }
 
@@ -189,6 +189,23 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         return true;
     }
 
+    /**
+     * True when the aggregate computes one value, written once or several times ({@code MIN(n.name), MIN(n.name)},
+     * as in JOB 17a): every expression is the same function of the same arguments, so one best value serves all.
+     */
+    static boolean allSameAggregate(List<Mutable<ILogicalExpression>> exprs) {
+        if (exprs.isEmpty()) {
+            return false;
+        }
+        ILogicalExpression first = exprs.get(0).getValue();
+        for (int i = 1; i < exprs.size(); i++) {
+            if (!first.equals(exprs.get(i).getValue())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // ==================== Helper structure ====================
 
     /** PLAQUE is off and the helper structure is at step j: only the Bloom filter of the build keys is attached. */
@@ -213,7 +230,8 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             return false;
         }
         AggregateOperator aggOp = (AggregateOperator) op;
-        ILogicalExpression expr = aggOp.getExpressions().size() == 1 ? aggOp.getExpressions().get(0).getValue() : null;
+        ILogicalExpression expr =
+                allSameAggregate(aggOp.getExpressions()) ? aggOp.getExpressions().get(0).getValue() : null;
         if (!(expr instanceof AggregateFunctionCallExpression)) {
             return false;
         }

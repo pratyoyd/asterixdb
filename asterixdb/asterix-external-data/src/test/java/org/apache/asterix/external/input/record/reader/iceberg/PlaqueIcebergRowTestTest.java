@@ -31,15 +31,20 @@ import java.util.Map;
 import org.apache.asterix.dataflow.data.nontagged.serde.ADoubleSerializerDeserializer;
 import org.apache.asterix.dataflow.data.nontagged.serde.AFloatSerializerDeserializer;
 import org.apache.asterix.dataflow.data.nontagged.serde.AInt64SerializerDeserializer;
+import org.apache.asterix.dataflow.data.nontagged.serde.AStringSerializerDeserializer;
 import org.apache.asterix.external.util.ExternalDataConstants.IcebergOptions;
 import org.apache.asterix.om.base.ADouble;
 import org.apache.asterix.om.base.AFloat;
 import org.apache.asterix.om.base.AInt64;
+import org.apache.asterix.om.base.AString;
 import org.apache.asterix.om.types.ATypeTag;
+import org.apache.asterix.runtime.operators.plaque.PlaqueGroupThresholdState;
 import org.apache.asterix.runtime.operators.plaque.PlaqueThresholdRegistry;
 import org.apache.asterix.runtime.operators.plaque.PlaqueThresholdState;
 import org.apache.hyracks.api.context.IHyracksTaskContext;
 import org.apache.hyracks.api.job.JobId;
+import org.apache.hyracks.util.string.UTF8StringReader;
+import org.apache.hyracks.util.string.UTF8StringWriter;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.GenericRecord;
@@ -63,6 +68,7 @@ public class PlaqueIcebergRowTestTest {
             Types.NestedField.optional(3, "f", Types.FloatType.get()),
             Types.NestedField.optional(4, "d", Types.DoubleType.get()),
             Types.NestedField.optional(5, "s", Types.StringType.get()));
+    private static final Schema WITH_BOOLEAN = new Schema(Types.NestedField.optional(1, "b", Types.BooleanType.get()));
     private static final int ROWS = 20_000;
     private static final String HANDLE = "h";
     private static final JobId JOB = new JobId(987654332L);
@@ -75,9 +81,10 @@ public class PlaqueIcebergRowTestTest {
     @Test
     public void noRowTestForAQueryWithoutOneOrAnUnsupportedColumn() {
         Assert.assertNull(PlaqueIcebergRowTest.create(new HashMap<>(), SCHEMA, ctx()));
-        Assert.assertNull(PlaqueIcebergRowTest.create(config("s", true), SCHEMA, ctx()));
         Assert.assertNull(PlaqueIcebergRowTest.create(config("nope", true), SCHEMA, ctx()));
-        for (String c : new String[] { "k", "i", "f", "d" }) {
+        Assert.assertNull("a type without a row test",
+                PlaqueIcebergRowTest.create(config("b", true), WITH_BOOLEAN, ctx()));
+        for (String c : new String[] { "k", "i", "f", "d", "s" }) {
             Assert.assertNotNull(c, PlaqueIcebergRowTest.create(config(c, true), SCHEMA, ctx()));
         }
     }
@@ -192,6 +199,150 @@ public class PlaqueIcebergRowTestTest {
             }
             dir.delete();
         }
+    }
+
+    // ---- strings ----
+
+    @Test
+    public void aStringIsWrittenAsTheParserWouldWriteIt() throws Exception {
+        PlaqueIcebergRowTest s = PlaqueIcebergRowTest.create(config("s", true), SCHEMA, ctx());
+        char[] big = new char[5000];
+        Arrays.fill(big, 'x');
+        for (String v : new String[] { "", "a", "2 Days in New York", "\u00e9t\u00e9 \u6771\u4eac",
+                "\uD83D\uDE00 Movie", new String(big), "short again" }) {
+            int len = s.write(v); // value() is the string buffer only after write()
+            Assert.assertArrayEquals(v, str(v), Arrays.copyOf(s.value(), len));
+        }
+        int len = s.write(new StringBuilder("abc"));
+        Assert.assertArrayEquals("any CharSequence", str("abc"), Arrays.copyOf(s.value(), len));
+    }
+
+    @Test
+    public void minOnAStringDropsEqualAndWorseRowsAndKeepsBetterAndNullOnes() throws Exception {
+        PlaqueThresholdState state = PlaqueThresholdRegistry.INSTANCE.getOrCreate(JOB, HANDLE, false);
+        PlaqueIcebergRowTest t = PlaqueIcebergRowTest.create(config("s", false), SCHEMA, ctx());
+        Assert.assertTrue("no best value yet", t.keep(srow("Zorro")));
+        byte[] best = str("Batman");
+        state.update(best, 0, best.length);
+        Assert.assertFalse("worse", t.keep(srow("Zorro")));
+        Assert.assertFalse("equal", t.keep(srow("Batman")));
+        Assert.assertFalse("longer with the same start is higher", t.keep(srow("Batman Returns")));
+        Assert.assertTrue("better", t.keep(srow("Alien")));
+        Assert.assertTrue("a prefix is lower", t.keep(srow("Bat")));
+        Assert.assertTrue("null", t.keep(srow(null)));
+        Assert.assertEquals("every row but the null one", 6, t.tested());
+        Assert.assertEquals(3, t.dropped());
+    }
+
+    /** The row test follows AsterixDB's order where it differs from Iceberg's: an emoji is below a full-width letter. */
+    @Test
+    public void theRowTestUsesAsterixOrder() throws Exception {
+        PlaqueThresholdState state = PlaqueThresholdRegistry.INSTANCE.getOrCreate(JOB, HANDLE, false);
+        PlaqueIcebergRowTest t = PlaqueIcebergRowTest.create(config("s", false), SCHEMA, ctx());
+        byte[] best = str("\uFF21\uFF21");
+        state.update(best, 0, best.length);
+        Assert.assertTrue(t.keep(srow("\uD83D\uDE00 Movie")));
+        Assert.assertFalse(t.keep(srow("\uFF21\uFF22\uFF23")));
+    }
+
+    @Test
+    public void aFileReadThroughTheReaderKeepsExactlyTheStringsThatCanWin() throws Exception {
+        File dir = Files.createTempDirectory("plaque-row-test").toFile();
+        try {
+            File file = write(dir);
+            PlaqueThresholdState state = PlaqueThresholdRegistry.INSTANCE.getOrCreate(JOB, HANDLE, true);
+            byte[] best = str("v19990");
+            state.update(best, 0, best.length);
+            PlaqueIcebergRowTest t = PlaqueIcebergRowTest.create(config("s", true), SCHEMA, ctx());
+            int expected = 0;
+            for (long k = 0; k < ROWS; k++) {
+                expected += ("v" + k).compareTo("v19990") > 0 ? 1 : 0;
+            }
+            int kept = 0;
+            try (CloseableIterable<Record> it =
+                    PlaqueIcebergRowTest.apply(t, IcebergFileRecordReader.openStandardRead(null,
+                            org.apache.iceberg.Files.localInput(file), task(file), SCHEMA, SCHEMA, null, null))) {
+                for (Record r : it) {
+                    kept++;
+                    Assert.assertTrue(r.getField("s").toString().compareTo("v19990") > 0);
+                    Assert.assertEquals("v" + r.getField("k"), r.getField("s").toString());
+                }
+            }
+            Assert.assertTrue(expected > 0 && expected < ROWS);
+            Assert.assertEquals(expected, kept);
+            Assert.assertEquals(ROWS - expected, t.dropped());
+        } finally {
+            for (File f : dir.listFiles()) {
+                f.delete();
+            }
+            dir.delete();
+        }
+    }
+
+    /** Iceberg's own row-group test accepts a string comparison: no row group can hold a value below "a". */
+    @Test
+    public void aStringRowGroupFilterSkipsRowGroupsThatCannotWin() throws Exception {
+        File dir = Files.createTempDirectory("plaque-row-test").toFile();
+        try {
+            File file = write(dir);
+            Assert.assertEquals("every value starts with v: nothing is below a", 0,
+                    count(file, Expressions.lessThan("s", "a")));
+            Assert.assertEquals("nothing is above w", 0, count(file, Expressions.greaterThan("s", "w")));
+            Assert.assertEquals("a row group that may hold a winner is read", ROWS,
+                    count(file, Expressions.lessThan("s", "v5")));
+        } finally {
+            for (File f : dir.listFiles()) {
+                f.delete();
+            }
+            dir.delete();
+        }
+    }
+
+    @Test
+    public void groupRowTestWithAStringValue() throws Exception {
+        Map<String, String> c = config("s", true);
+        c.put(IcebergOptions.PLAQUE_ROW_TEST_GROUP_FIELD, "k");
+        PlaqueIcebergRowTest t = PlaqueIcebergRowTest.create(c, SCHEMA, ctx());
+        PlaqueGroupThresholdState state = PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, true, 0);
+        byte[] key = int64(5);
+        byte[] best = str("1995-03-10");
+        state.update(key, 0, key.length, best, 0, best.length);
+        Assert.assertEquals("string-slots", state.form());
+        Assert.assertFalse("worse", t.keep(srow(5, "1995-03-09")));
+        Assert.assertFalse("equal", t.keep(srow(5, "1995-03-10")));
+        Assert.assertTrue("better", t.keep(srow(5, "1995-03-11")));
+        Assert.assertTrue("a group without a bound", t.keep(srow(6, "1990-01-01")));
+    }
+
+    private static int count(File file, org.apache.iceberg.expressions.Expression rowGroupFilter) throws Exception {
+        int n = 0;
+        try (CloseableIterable<Record> it = IcebergFileRecordReader.openStandardRead(null,
+                org.apache.iceberg.Files.localInput(file), task(file), SCHEMA, SCHEMA, null, rowGroupFilter)) {
+            for (Record r : it) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static Record srow(String s) {
+        return srow(1, s);
+    }
+
+    private static Record srow(long k, String s) {
+        GenericRecord r = GenericRecord.create(SCHEMA);
+        r.setField("k", k);
+        r.setField("s", s);
+        return r;
+    }
+
+    private static byte[] str(String v) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bos);
+        out.writeByte(ATypeTag.SERIALIZED_STRING_TYPE_TAG);
+        new AStringSerializerDeserializer(new UTF8StringWriter(), new UTF8StringReader()).serialize(new AString(v),
+                out);
+        return bos.toByteArray();
     }
 
     private static File write(File dir) throws Exception {

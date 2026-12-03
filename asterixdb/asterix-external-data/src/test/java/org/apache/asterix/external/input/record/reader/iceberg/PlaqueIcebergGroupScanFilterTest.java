@@ -48,7 +48,8 @@ public class PlaqueIcebergGroupScanFilterTest {
     private static final Schema SCHEMA = new Schema(Types.NestedField.optional(1, "k", Types.LongType.get()),
             Types.NestedField.required(2, "ik", Types.IntegerType.get()),
             Types.NestedField.optional(3, "v", Types.DoubleType.get()),
-            Types.NestedField.optional(4, "lv", Types.LongType.get()));
+            Types.NestedField.optional(4, "lv", Types.LongType.get()),
+            Types.NestedField.optional(5, "sv", Types.StringType.get()));
 
     @After
     public void cleanUp() {
@@ -61,8 +62,8 @@ public class PlaqueIcebergGroupScanFilterTest {
         PlaqueIcebergGroupScanFilter f = filter(true, "k", "v");
         bounds(true, 1, 100, 1200.0, 30, 500.0);
         FileScanTask below = task(1, 10, 50, 3, 400.0, 0L, 0L);
-        Number w = f.weakest(below);
-        Assert.assertEquals(500.0, w.doubleValue(), 0);
+        Object w = f.weakest(below);
+        Assert.assertEquals(500.0, (Double) w, 0);
         Assert.assertTrue(f.cannotBeat(f.valueBound(below), w));
         FileScanTask above = task(1, 10, 50, 3, 600.0, 0L, 0L);
         Assert.assertFalse(f.cannotBeat(f.valueBound(above), f.weakest(above)));
@@ -127,6 +128,86 @@ public class PlaqueIcebergGroupScanFilterTest {
         Assert.assertNull(f.weakest(task(1, 10, 50, 4, 400L, 0L, null)));
     }
 
+    // ---- string values ----
+
+    @Test
+    public void stringValueSkipsAFileThatCannotBeatTheWeakestBoundOfItsRange() {
+        PlaqueIcebergGroupScanFilter f = filter(true, "k", "sv");
+        stringBounds(true, 1, 100, "1995-06-17", 30, "1993-01-01");
+        FileScanTask below = task(1, 10, 50, 5, "1992-12-31", 0L, null);
+        Object w = f.weakest(below);
+        Assert.assertEquals("the weakest bound of keys 10 to 50 is the one of key 30", "1993-01-01", w);
+        Assert.assertTrue(f.cannotBeat(f.valueBound(below), w));
+        FileScanTask equal = task(1, 10, 50, 5, "1993-01-01", 0L, null);
+        Assert.assertTrue("ties are dropped", f.cannotBeat(f.valueBound(equal), f.weakest(equal)));
+        FileScanTask above = task(1, 10, 50, 5, "1993-01-02", 0L, null);
+        Assert.assertFalse(f.cannotBeat(f.valueBound(above), f.weakest(above)));
+        FileScanTask otherKeys = task(1, 40, 50, 5, "1994-01-01", 0L, null);
+        Assert.assertEquals("1995-06-17", f.weakest(otherKeys));
+        Assert.assertTrue(f.cannotBeat(f.valueBound(otherKeys), f.weakest(otherKeys)));
+        Assert.assertEquals(org.apache.iceberg.expressions.Expression.Operation.GT, f.rowGroupFilter(w).op());
+    }
+
+    @Test
+    public void stringValueMinSkipsAFileAboveTheWeakestBound() {
+        PlaqueIcebergGroupScanFilter f = filter(false, "k", "sv");
+        stringBounds(false, 1, 100, "1992-01-02", 30, "1994-05-05");
+        FileScanTask t = task(1, 10, 50, 5, "1994-05-06", 0L, null);
+        Assert.assertEquals("1994-05-05", f.weakest(t));
+        Assert.assertTrue(f.cannotBeat(f.valueBound(t), f.weakest(t)));
+        Assert.assertEquals(org.apache.iceberg.expressions.Expression.Operation.LT,
+                f.rowGroupFilter(f.weakest(t)).op());
+    }
+
+    @Test
+    public void stringValueNeedsABoundForEveryKeyOfTheRangeAndNoNullKey() {
+        PlaqueIcebergGroupScanFilter f = filter(true, "k", "sv");
+        stringBounds(true, 1, 100, "1995-06-17", 30, null); // key 30 has no bound
+        Assert.assertNull(f.weakest(task(1, 10, 50, 5, "1990-01-01", 0L, null)));
+        Assert.assertNotNull(f.weakest(task(1, 31, 50, 5, "1990-01-01", 0L, null)));
+        Assert.assertNull("null keys in the file", f.weakest(task(1, 31, 50, 5, "1990-01-01", 3L, null)));
+        Assert.assertNull("outside the store", f.weakest(task(1, 31, 500, 5, "1990-01-01", 0L, null)));
+    }
+
+    @Test
+    public void stringValueWithACharacterTheSortOrdersDisagreeOnIsNotSkipped() {
+        PlaqueIcebergGroupScanFilter f = filter(false, "k", "sv");
+        stringBounds(false, 1, 100, "\uFF21\uFF21", -1, null);
+        FileScanTask t = task(1, 10, 50, 5, "\uFF21\uFF22\uFF23", 0L, null);
+        Assert.assertNotNull(f.weakest(t));
+        Assert.assertFalse(f.cannotBeat(f.valueBound(t), f.weakest(t)));
+        Assert.assertTrue(PlaqueIcebergScanFilter.orderUnsafe(f.valueBound(t), f.weakest(t)));
+    }
+
+    @Test
+    public void aStoreOfNumbersGivesNothingForAStringColumnAndTheReverse() {
+        PlaqueIcebergGroupScanFilter onString = filter(true, "k", "sv");
+        bounds(true, 1, 100, 1200.0, -1, 0); // the store holds doubles
+        Assert.assertNull(onString.weakest(task(1, 10, 50, 5, "a", 0L, null)));
+        cleanUp();
+        PlaqueIcebergGroupScanFilter onDouble = filter(true, "k", "v");
+        stringBounds(true, 1, 100, "m", -1, null); // the store holds strings
+        Assert.assertNull(onDouble.weakest(task(1, 10, 50, 3, 400.0, 0L, 0L)));
+    }
+
+    /** Keys from..to get the string bound {@code all}, except key {@code special}: {@code value}, or none if null. */
+    private static void stringBounds(boolean isMax, int from, int to, String all, int special, String value) {
+        PlaqueGroupThresholdState s = PlaqueThresholdRegistry.INSTANCE.getOrCreateGroupState(JOB, HANDLE, isMax, 0);
+        for (int k = from; k <= to; k++) {
+            if (k == special && value == null) {
+                continue;
+            }
+            byte[] kb = ByteBuffer.allocate(9).put(ATypeTag.SERIALIZED_INT64_TYPE_TAG).putLong(k).array();
+            byte[] utf8 = org.apache.hyracks.util.string.UTF8StringUtil.writeStringToBytes(k == special ? value : all);
+            byte[] vb = ByteBuffer.allocate(1 + utf8.length).put(ATypeTag.SERIALIZED_STRING_TYPE_TAG).put(utf8).array();
+            try {
+                s.update(kb, 0, 9, vb, 0, vb.length);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
     // ---- helpers ----
 
     private static PlaqueIcebergGroupScanFilter filter(boolean isMax, String key, String value) {
@@ -160,7 +241,7 @@ public class PlaqueIcebergGroupScanFilterTest {
         }
     }
 
-    private static FileScanTask task(int keyField, long keyLo, long keyHi, int valueField, Number valueBound,
+    private static FileScanTask task(int keyField, long keyLo, long keyHi, int valueField, Object valueBound,
             Long keyNulls, Long valueNans) {
         Type keyType = SCHEMA.findField(keyField).type();
         Type valueType = SCHEMA.findField(valueField).type();

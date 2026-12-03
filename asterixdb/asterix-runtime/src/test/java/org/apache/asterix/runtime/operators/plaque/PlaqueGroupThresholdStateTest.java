@@ -132,10 +132,10 @@ public class PlaqueGroupThresholdStateTest {
     }
 
     @Test
-    public void stringValueStartsInTheTable() throws Exception {
+    public void stringValueStartsInStringSlots() throws Exception {
         PlaqueGroupThresholdState s = new PlaqueGroupThresholdState(true);
         update(s, big(1), str("m"));
-        Assert.assertEquals("table", s.form());
+        Assert.assertEquals("string-slots", s.form());
         Assert.assertEquals(DROP, test(s, big(1), str("a")));
     }
 

@@ -18,6 +18,8 @@
  */
 package org.apache.asterix.external.input.record.reader.iceberg;
 
+import java.io.DataOutput;
+import java.io.IOException;
 import java.util.Map;
 
 import org.apache.asterix.dataflow.data.nontagged.comparators.AGenericAscBinaryComparatorFactory;
@@ -30,7 +32,9 @@ import org.apache.asterix.runtime.operators.plaque.PlaqueThresholdState;
 import org.apache.hyracks.api.context.IHyracksTaskContext;
 import org.apache.hyracks.api.dataflow.value.IBinaryComparator;
 import org.apache.hyracks.api.exceptions.HyracksDataException;
+import org.apache.hyracks.data.std.util.ArrayBackedValueStorage;
 import org.apache.hyracks.util.string.UTF8StringUtil;
+import org.apache.hyracks.util.string.UTF8StringWriter;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.CloseableIterable;
@@ -42,11 +46,12 @@ import org.apache.logging.log4j.Logger;
 /**
  * PLAQUE scalar MAX / MIN inside an Iceberg reader: after Iceberg has read a row and before AsterixDB converts it,
  * a row whose value cannot beat the best value found so far is dropped. The value is written as the AsterixDB value
- * the parser would make of it (int and long as BIGINT, float as FLOAT, double as DOUBLE) and compared by the PLAQUE
- * tuple filter's own test (same state, same comparator, an equal value dropped). Null values are kept.
+ * the parser would make of it (int and long as BIGINT, float as FLOAT, double as DOUBLE, string as STRING) and
+ * compared by the PLAQUE tuple filter's own test (same state, same comparator, an equal value dropped). Null values
+ * are kept.
  * <p>
- * Only top-level int, long, float and double columns; for any other column {@link #create} returns {@code null}
- * and says so in the log.
+ * Only top-level int, long, float, double and string columns; for any other column {@link #create} returns
+ * {@code null} and says so in the log.
  * <p>
  * GROUP BY MAX / MIN: with a group column (int, long or string, written as BIGINT or STRING as the parser does), the
  * row is tested against the bound of its own group in the node's group-bound store instead.
@@ -58,7 +63,10 @@ final class PlaqueIcebergRowTest {
     private final Type.TypeID type;
     private final IBinaryComparator comparator =
             new AGenericAscBinaryComparatorFactory(BuiltinType.ANY, BuiltinType.ANY).createBinaryComparator();
-    private final byte[] value = new byte[9];
+    // the row's value as written by write(): the fixed array for a number, the string buffer's array for a string
+    private byte[] value = new byte[9];
+    private final ArrayBackedValueStorage stringValue = new ArrayBackedValueStorage();
+    private final UTF8StringWriter stringWriter = new UTF8StringWriter();
     // GROUP BY MAX/MIN, else null
     private final PlaqueGroupThresholdState groupState;
     private final String groupField;
@@ -90,8 +98,8 @@ final class PlaqueIcebergRowTest {
         }
         Types.NestedField f = schema.asStruct().field(name);
         Type.TypeID id = f == null ? null : f.type().typeId();
-        if (id != Type.TypeID.INTEGER && id != Type.TypeID.LONG && id != Type.TypeID.FLOAT
-                && id != Type.TypeID.DOUBLE) {
+        if (id != Type.TypeID.INTEGER && id != Type.TypeID.LONG && id != Type.TypeID.FLOAT && id != Type.TypeID.DOUBLE
+                && id != Type.TypeID.STRING) {
             LOGGER.info("plaque iceberg row test off: column {} has type {}", name, f == null ? "none" : f.type());
             return null;
         }
@@ -153,6 +161,17 @@ final class PlaqueIcebergRowTest {
                 return putLong(ATypeTag.SERIALIZED_INT64_TYPE_TAG, (Long) v);
             case DOUBLE:
                 return putLong(ATypeTag.SERIALIZED_DOUBLE_TYPE_TAG, Double.doubleToLongBits((Double) v));
+            case STRING:
+                try {
+                    stringValue.reset();
+                    DataOutput out = stringValue.getDataOutput();
+                    out.writeByte(ATypeTag.SERIALIZED_STRING_TYPE_TAG);
+                    stringWriter.writeUTF8(v instanceof CharSequence ? (CharSequence) v : v.toString(), out);
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                value = stringValue.getByteArray();
+                return stringValue.getLength();
             default: // FLOAT
                 int bits = Float.floatToIntBits((Float) v);
                 value[0] = ATypeTag.SERIALIZED_FLOAT_TYPE_TAG;

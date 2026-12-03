@@ -397,8 +397,12 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
             // PLAQUE runtime data skipping needs each file's bounds for its column at the readers.
             String plaqueScanField = configuration.get(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FIELD);
             if (PlaqueIcebergScanFilter.supportedField(schemaAtSnapshot, plaqueScanField) != null) {
-                scan = variantFilter == null ? scan.includeColumnStats(Set.of(plaqueScanField))
-                        : scan.includeColumnStats();
+                // the GROUP BY file test also needs the bounds and the null count of the group column
+                String plaqueGroupField =
+                        configuration.get(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_GROUP_FIELD);
+                Set<String> plaqueStatsColumns = plaqueGroupField == null || plaqueGroupField.equals(plaqueScanField)
+                        ? Set.of(plaqueScanField) : Set.of(plaqueScanField, plaqueGroupField);
+                scan = variantFilter == null ? scan.includeColumnStats(plaqueStatsColumns) : scan.includeColumnStats();
             }
             // The PLAQUE DISTINCT filter needs them too, for its column (a query has one or the other).
             Types.NestedField plaqueDistinctField = PlaqueIcebergDistinctScanFilter.supportedField(schemaAtSnapshot,
