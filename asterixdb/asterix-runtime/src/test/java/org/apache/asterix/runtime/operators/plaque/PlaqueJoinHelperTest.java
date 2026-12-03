@@ -174,6 +174,70 @@ public class PlaqueJoinHelperTest {
         h.walkDone();
     }
 
+    // ---- multi-MIN: helper in a mode where it drops nothing itself ----
+
+    private final PlaqueThresholdState best2 = new PlaqueThresholdState(true);
+
+    /** MAX(a), MAX(b) of one build side: rows (key, a, b). */
+    private Helper multi(String step, boolean joinDeath, boolean twoColumns, Row... build) throws Exception {
+        Config c = config(step, PlaqueJoinHelperFactory.MAX);
+        c.multi = true;
+        c.joinDeath = joinDeath;
+        Helper h = new Helper(c, best, null, dead, null, 0, 1, "t");
+        if (twoColumns) {
+            c.moreAnswerIdx = new int[] { 2 };
+            c.moreAnswerHandles = new String[] { "h2" };
+            c.moreIsMax = new boolean[] { true };
+            h.setMore(new PlaqueThresholdState[] { best2 });
+        }
+        return built(h, build);
+    }
+
+    private static Row r3(long key, long a, long b) {
+        return new Row(bigint(key), bigint(a), bigint(b));
+    }
+
+    @Test
+    public void multiDropsNothingAtTheJoin() throws Exception {
+        Helper h = multi("c1", false, false, r(7, 90));
+        Assert.assertFalse("the combined check decides, not the join", h.checksDead());
+        bestIs(95);
+        h.joined(s(7), 0, true);
+        Assert.assertFalse("without join death a joined key is not recorded", deadKey(7));
+        Helper j = multi("c1", true, false, r(8, 90));
+        j.joined(s(8), 0, true);
+        Assert.assertTrue("with join death it is", deadKey(8));
+    }
+
+    @Test
+    public void multiKeyDiesOnlyWhenDeadForEveryColumnByList() throws Exception {
+        Helper h = multi("c2", false, true, r3(7, 90, 5), r3(9, 40, 50));
+        bestIs(95);
+        best2.update(bigint(10), 0, 9);
+        h.tick(cmp);
+        Assert.assertTrue(deadKey(7));
+        Assert.assertFalse("column b of key 9 can still beat 10", deadKey(9));
+        Assert.assertFalse(h.isDone());
+        best2.update(bigint(60), 0, 9);
+        h.tick(cmp);
+        Assert.assertTrue(deadKey(9));
+        Assert.assertTrue(h.isDone());
+    }
+
+    @Test
+    public void multiKeyDiesOnlyWhenDeadForEveryColumnByWalk() throws Exception {
+        Row[] build = { r3(7, 90, 5), r3(9, 40, 50) };
+        Helper h = multi("c1", false, true, build);
+        bestIs(95);
+        best2.update(bigint(10), 0, 9);
+        walk(h, build);
+        Assert.assertTrue(deadKey(7));
+        Assert.assertFalse(deadKey(9));
+        best2.update(bigint(60), 0, 9);
+        walk(h, build);
+        Assert.assertTrue(deadKey(9));
+    }
+
     @Test
     public void maxRowIsDeadWhenItCannotBeatTheBest() throws Exception {
         Helper h = max("b", r(7, 90));

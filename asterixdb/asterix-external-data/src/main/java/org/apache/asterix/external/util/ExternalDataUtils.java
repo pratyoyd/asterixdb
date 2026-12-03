@@ -1211,6 +1211,9 @@ public class ExternalDataUtils {
         if (projectionInfo.isPlaqueScanFlush()) {
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FLUSH, "true");
         }
+        if (projectionInfo.getPlaqueMulti() != null) {
+            properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_MULTI, projectionInfo.getPlaqueMulti());
+        }
         if (projectionInfo.getPlaqueDistinctHandle() != null) {
             properties.put(ExternalDataConstants.IcebergOptions.PLAQUE_DISTINCT_HANDLE,
                     projectionInfo.getPlaqueDistinctHandle());

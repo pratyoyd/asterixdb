@@ -165,6 +165,8 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
             reader.setPlaqueGroupScanFilter(plaqueGroupScanFilter);
             reader.setPlaqueDistinctFilter(PlaqueIcebergDistinctScanFilter.create(originalConfiguration,
                     schemaAtSnapshot, context.getTaskContext()));
+            reader.setPlaqueMultiFilter(PlaqueIcebergMultiScanFilter.create(originalConfiguration, schemaAtSnapshot,
+                    context.getTaskContext()));
             reader.setPlaqueRowTest(
                     PlaqueIcebergRowTest.create(originalConfiguration, schemaAtSnapshot, context.getTaskContext()));
             reader.setPlaqueScanFlush(Boolean
@@ -410,6 +412,11 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
             if (plaqueDistinctField != null) {
                 scan = variantFilter == null ? scan.includeColumnStats(Set.of(plaqueDistinctField.name()))
                         : scan.includeColumnStats();
+            }
+            // and the multi-MIN file check, for each of its columns on this scan (a query has one or the other)
+            Set<String> plaqueMultiColumns = PlaqueIcebergMultiScanFilter.statsColumns(configuration, schemaAtSnapshot);
+            if (!plaqueMultiColumns.isEmpty()) {
+                scan = variantFilter == null ? scan.includeColumnStats(plaqueMultiColumns) : scan.includeColumnStats();
             }
             // TODO(iceberg-15384): remove — Iceberg does this during planning once the fix ships.
             // Compares each data file's manifest bounds for the requested variant sub-fields and returns false only

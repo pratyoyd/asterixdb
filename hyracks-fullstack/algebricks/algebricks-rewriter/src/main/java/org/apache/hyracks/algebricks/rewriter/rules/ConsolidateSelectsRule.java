@@ -118,6 +118,7 @@ public class ConsolidateSelectsRule implements IAlgebraicRewriteRule {
     private static boolean isPlaque(AbstractLogicalOperator select) {
         return Boolean.TRUE.equals(select.getAnnotations().get("plaque-filter"))
                 || Boolean.TRUE.equals(select.getAnnotations().get("plaque-group-filter"))
-                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-distinct"));
+                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-distinct"))
+                || Boolean.TRUE.equals(select.getAnnotations().get("plaque-multi"));
     }
 }

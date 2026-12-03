@@ -91,10 +91,27 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
         public int bloomBits;
         public boolean propagation;
         public int propagationInterval;
+        /**
+         * One of several MIN / MAX of one aggregate (multi-MIN): the join drops no build row itself (a row dead for
+         * this MIN may still improve another), and keys die only as {@link #joinDeath} allows; the combined check on
+         * the probe side reads the dead set.
+         */
+        public boolean multi;
+        /** multi: whether a joined probe key dies (the join's output reaches the aggregate row by row, one key) */
+        public boolean joinDeath = true;
+        /**
+         * multi: further MIN / MAX of the same aggregate whose column comes from this build side too (JOB: title and
+         * production_year of title). A build row is dead only when it is dead for every one of them, so a key is
+         * dead only when it is dead for all of them; null when there are none.
+         */
+        public int[] moreAnswerIdx;
+        public String[] moreAnswerHandles;
+        public boolean[] moreIsMax;
 
         @Override
         public String toString() {
-            return step + ", " + (kind == MAX ? "MAX" : kind == MIN ? "MIN" : "DISTINCT") + ", " + deadHandle;
+            return step + ", " + (kind == MAX ? "MAX" : kind == MIN ? "MIN" : "DISTINCT") + ", " + deadHandle
+                    + (multi ? ", multi, joinDeath=" + joinDeath : "");
         }
     }
 
@@ -167,6 +184,13 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
         }
         Helper helper = new Helper(config, best, seen, dead, sender, partition, nPartitions,
                 "job=" + jobId + ", handle=" + config.deadHandle + ", task=" + ctx.getTaskAttemptId());
+        if (config.moreAnswerHandles != null && best != null) {
+            PlaqueThresholdState[] more = new PlaqueThresholdState[config.moreAnswerHandles.length];
+            for (int i = 0; i < more.length; i++) {
+                more[i] = reg.getOrCreate(jobId, config.moreAnswerHandles[i], config.moreIsMax[i]);
+            }
+            helper.setMore(more);
+        }
         dead.observers.incrementAndGet();
         // a PLAQUE tuple filter that closes as the last one of its job drops the job's state on this process (the
         // filter on R's scan closes when R has been read); the helper counts as one so that the best value and the
@@ -198,6 +222,9 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
         private final int partition;
         private final int nParts;
         private final String name;
+        /** learns which build rows are dead (step b and later) */
+        private final boolean learnsDead;
+        /** leaves dead build rows out of the join result (not in a multi-MIN helper) */
         private final boolean checksDead;
         private final boolean sendsKeys;
         private final boolean gated;
@@ -220,6 +247,16 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
         private byte keyTag;
         private boolean typeGuard;
         private byte[] bestOfCopy; // MAX / MIN: the copy's best R.a
+        // multi: the further MIN / MAX of this build side (Config.moreAnswerIdx), null when there are none
+        private PlaqueThresholdState[] more;
+        private byte[][] moreBestOfCopy;
+        private HashMap<ByteArrayWrapper, byte[][]> moreBestOfKey;
+        /** per further column, the list's key ids (positions in listKeys) from the worst best value to the best */
+        private int[][] moreOrder;
+        private byte[][][] moreBestOfId;
+        private int[] morePos;
+        /** per key id, how many columns call it dead so far; the key dies when all do */
+        private int[] deadColumns;
         private HashSet<ByteArrayWrapper> valuesOfCopy; // DISTINCT: the copy's values of R.a
         private boolean stopOff;
         private boolean built;
@@ -280,12 +317,16 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             this.best = best;
             this.seen = seen;
             this.dead = dead;
+            if (c.multi && dead != null) {
+                dead.keepBuildKeys(); // the combined check drops rows whose key the build side does not have
+            }
             this.sender = sender;
             this.partition = partition;
             this.nParts = nParts;
             this.name = name;
             boolean learns = best != null || seen != null;
-            this.checksDead = learns && !"j".equals(c.step);
+            this.learnsDead = learns && !"j".equals(c.step);
+            this.checksDead = learnsDead && !c.multi;
             this.sendsKeys = learns && ("c1".equals(c.step) || "c2".equals(c.step));
             this.gated = c.leftOuter && c.kind == DISTINCT;
             this.listOn = sendsKeys && "c2".equals(c.step);
@@ -302,7 +343,7 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             if (sender != null) {
                 dead.trackNew();
             }
-            if (checksDead && c.kind == DISTINCT) {
+            if (learnsDead && c.kind == DISTINCT) {
                 valuesOfCopy = new HashSet<>();
             }
             if (listOn) {
@@ -331,6 +372,42 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             }
             // MAX and MIN ignore null and missing; strict: a value equal to the best so far changes nothing
             return isUnknown(a, start, len) || !best.passes(a, start, len, comparator, true);
+        }
+
+        /** Sets the further MIN / MAX of this build side; before the build side is read. */
+        void setMore(PlaqueThresholdState[] more) {
+            this.more = more;
+            this.moreBestOfCopy = new byte[more.length][];
+            if (listOn) {
+                moreBestOfKey = new HashMap<>();
+            }
+        }
+
+        /** Whether a value of the further column j is dead. */
+        private boolean moreDead(int j, byte[] a, int start, int len, IBinaryComparator comparator)
+                throws HyracksDataException {
+            return isUnknown(a, start, len) || !more[j].passes(a, start, len, comparator, true);
+        }
+
+        private boolean moreBetter(int j, byte[] b, int start, int len, byte[] than) throws HyracksDataException {
+            int r = cmp.compare(b, start, len, than, 0, than.length);
+            return c.moreIsMax[j] ? r > 0 : r < 0;
+        }
+
+        /** Whether a build row is dead for every column; the first column's value is given. */
+        private boolean rowDead(IFrameTupleAccessor acc, int t, byte[] b, IBinaryComparator comparator)
+                throws HyracksDataException {
+            if (!valueDead(b, acc.getAbsoluteFieldStartOffset(t, c.answerIdx), acc.getFieldLength(t, c.answerIdx),
+                    comparator)) {
+                return false;
+            }
+            for (int j = 0; more != null && j < more.length; j++) {
+                int idx = c.moreAnswerIdx[j];
+                if (!moreDead(j, b, acc.getAbsoluteFieldStartOffset(t, idx), acc.getFieldLength(t, idx), comparator)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         // ---------------------------------------------------------------- build
@@ -369,7 +446,7 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
                     buildKeys = null;
                 }
             }
-            if (!checksDead) {
+            if (!learnsDead) {
                 return;
             }
             int aStart = acc.getAbsoluteFieldStartOffset(t, c.answerIdx);
@@ -386,8 +463,19 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             } else if (!aUnknown && (bestOfCopy == null || better(b, aStart, aLen, bestOfCopy))) {
                 bestOfCopy = Arrays.copyOfRange(b, aStart, aStart + aLen);
             }
+            for (int j = 0; more != null && j < more.length; j++) {
+                int mStart = acc.getAbsoluteFieldStartOffset(t, c.moreAnswerIdx[j]);
+                int mLen = acc.getFieldLength(t, c.moreAnswerIdx[j]);
+                if (!isUnknown(b, mStart, mLen)
+                        && (moreBestOfCopy[j] == null || moreBetter(j, b, mStart, mLen, moreBestOfCopy[j]))) {
+                    moreBestOfCopy[j] = Arrays.copyOfRange(b, mStart, mStart + mLen);
+                }
+            }
             if (listOn) {
                 listRow(b, kStart, kLen, aStart, aLen, aUnknown);
+                if (listOn && moreBestOfKey != null) {
+                    moreListRow(acc, t, b, kStart, kLen);
+                }
             }
         }
 
@@ -438,10 +526,33 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             }
         }
 
+        /** The further columns' best value per key, for the list. */
+        private void moreListRow(IFrameTupleAccessor acc, int t, byte[] b, int kStart, int kLen)
+                throws HyracksDataException {
+            ByteArrayWrapper key = new ByteArrayWrapper(b, kStart, kLen);
+            byte[][] olds = moreBestOfKey.get(key);
+            if (olds == null) {
+                olds = new byte[more.length][];
+                moreBestOfKey.put(key, olds);
+                listBytes += 16L * more.length + LIST_ENTRY_OVERHEAD;
+            }
+            for (int j = 0; j < more.length; j++) {
+                int mStart = acc.getAbsoluteFieldStartOffset(t, c.moreAnswerIdx[j]);
+                int mLen = acc.getFieldLength(t, c.moreAnswerIdx[j]);
+                if (!isUnknown(b, mStart, mLen) && (olds[j] == null || moreBetter(j, b, mStart, mLen, olds[j]))) {
+                    if (olds[j] == null) {
+                        listBytes += mLen;
+                    }
+                    olds[j] = Arrays.copyOfRange(b, mStart, mStart + mLen);
+                }
+            }
+        }
+
         private void dropList() {
             listOn = false;
             listDropped = true;
             listBytes = 0;
+            moreBestOfKey = null;
             bestOfKey = null;
             keyIds = null;
             keysOfValue = null;
@@ -485,7 +596,7 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             if (listOn) {
                 finishList();
             }
-            if (checksDead && c.kind == DISTINCT && !stopOff) {
+            if (learnsDead && c.kind == DISTINCT && !stopOff) {
                 stopPending = new ArrayList<>(valuesOfCopy);
             }
             valuesOfCopy = null;
@@ -586,6 +697,62 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             }
             listKeys = k;
             listBest = v;
+            if (moreBestOfKey != null) {
+                finishMoreList(n);
+            }
+        }
+
+        /** The further columns' orders over the list's key ids (positions in listKeys), worst best value first. */
+        private void finishMoreList(int n) throws HyracksDataException {
+            int m = more.length;
+            moreBestOfId = new byte[m][n][];
+            for (int id = 0; id < n; id++) {
+                byte[][] bests = moreBestOfKey.get(new ByteArrayWrapper(listKeys[id], 0, listKeys[id].length));
+                for (int j = 0; bests != null && j < m; j++) {
+                    moreBestOfId[j][id] = bests[j];
+                }
+            }
+            moreBestOfKey = null;
+            moreOrder = new int[m][];
+            morePos = new int[m];
+            deadColumns = new int[n];
+            HyracksDataException[] failure = new HyracksDataException[1];
+            for (int j = 0; j < m; j++) {
+                byte[][] bestRef = moreBestOfId[j];
+                boolean isMax = c.moreIsMax[j];
+                Integer[] order = new Integer[n];
+                for (int i = 0; i < n; i++) {
+                    order[i] = i;
+                }
+                Arrays.sort(order, (x, y) -> {
+                    byte[] a = bestRef[x];
+                    byte[] b = bestRef[y];
+                    if (a == null || b == null) {
+                        return a == b ? 0 : a == null ? -1 : 1;
+                    }
+                    try {
+                        int r = cmp.compare(a, 0, a.length, b, 0, b.length);
+                        return isMax ? r : -r;
+                    } catch (HyracksDataException ex) {
+                        failure[0] = ex;
+                        return 0;
+                    }
+                });
+                if (failure[0] != null) {
+                    throw failure[0];
+                }
+                moreOrder[j] = new int[n];
+                for (int i = 0; i < n; i++) {
+                    moreOrder[j][i] = order[i];
+                }
+            }
+        }
+
+        /** One more column calls key id dead; the key dies when every column does. */
+        private void columnDead(int id) {
+            if (++deadColumns[id] == more.length + 1 && dead.addIfRoom(listKeys[id], 0, listKeys[id].length)) {
+                listKeysFound++;
+            }
         }
 
         // ---------------------------------------------------------------- probe
@@ -626,6 +793,11 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             if (!sendsKeys) {
                 return;
             }
+            sinceWalk++;
+            if (c.multi && !c.joinDeath) {
+                // below the top join a joined row may still be dropped before the aggregate: keys die by τ only
+                return;
+            }
             // the row has met every R row with its key: all of them are dead now, or there are none
             byte[] b = acc.getBuffer().array();
             int kStart = acc.getAbsoluteFieldStartOffset(t, c.probeKeyIdx);
@@ -633,7 +805,6 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             if (!isUnknown(b, kStart, kLen) && dead.addIfRoom(b, kStart, kLen)) {
                 keysAdded++;
             }
-            sinceWalk++;
             if (++sinceSend >= c.propagationInterval) {
                 sendKeys();
             }
@@ -648,7 +819,11 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
         }
 
         private long answerVersion() {
-            return best != null ? best.version() : seen.version();
+            long v = best != null ? best.version() : seen.version();
+            for (int j = 0; more != null && j < more.length; j++) {
+                v += more[j].version();
+            }
+            return v;
         }
 
         @Override
@@ -678,8 +853,7 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             if (isUnknown(b, kStart, kLen)) {
                 return;
             }
-            boolean live = !valueDead(b, acc.getAbsoluteFieldStartOffset(t, c.answerIdx),
-                    acc.getFieldLength(t, c.answerIdx), cmp);
+            boolean live = !rowDead(acc, t, b, cmp);
             for (int i = 0; i < slotKeys; i++) {
                 if (slotLen[i] == kLen
                         && Arrays.equals(slotBuf, slotOff[i], slotOff[i] + kLen, b, kStart, kStart + kLen)) {
@@ -739,7 +913,7 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
          * frame and from a timer, because both can become true while the copy receives no S rows.
          */
         synchronized void tick(IBinaryComparator comparator) throws HyracksDataException {
-            if (!built || closed || !checksDead) {
+            if (!built || closed || !learnsDead) {
                 return;
             }
             if (listOn) {
@@ -768,6 +942,21 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
                         int last = pendingValues.size() - 1;
                         pendingValues.set(pos, pendingValues.get(last));
                         pendingValues.remove(last);
+                    }
+                } else if (moreOrder != null) {
+                    while (listPos < listKeys.length && (listBest[listPos] == null
+                            || valueDead(listBest[listPos], 0, listBest[listPos].length, comparator))) {
+                        columnDead(listPos);
+                        listPos++;
+                    }
+                    for (int j = 0; j < moreOrder.length; j++) {
+                        int[] order = moreOrder[j];
+                        byte[][] bests = moreBestOfId[j];
+                        while (morePos[j] < order.length && (bests[order[morePos[j]]] == null || moreDead(j,
+                                bests[order[morePos[j]]], 0, bests[order[morePos[j]]].length, comparator))) {
+                            columnDead(order[morePos[j]]);
+                            morePos[j]++;
+                        }
                     }
                 } else {
                     while (listPos < listKeys.length && (listBest[listPos] == null
@@ -803,6 +992,10 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
                 allDead = stopPending.isEmpty();
             } else {
                 allDead = bestOfCopy == null || valueDead(bestOfCopy, 0, bestOfCopy.length, comparator);
+                for (int j = 0; allDead && more != null && j < more.length; j++) {
+                    allDead = moreBestOfCopy[j] == null
+                            || moreDead(j, moreBestOfCopy[j], 0, moreBestOfCopy[j].length, comparator);
+                }
             }
             if (allDead) {
                 done = true;
@@ -843,6 +1036,9 @@ public class PlaqueJoinHelperFactory implements IHashJoinHelperFactory {
             keyOfId = null;
             listKeys = null;
             listBest = null;
+            moreBestOfKey = null;
+            moreBestOfId = null;
+            moreOrder = null;
             pendingValues = null;
             stopPending = null;
             if (onClose != null) {

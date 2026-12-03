@@ -66,6 +66,8 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
     private String plaqueScanGroupField;
     // the scan hands on what its row filter kept before each skip decision (compiler.plaque.scanflush)
     private boolean plaqueScanFlush;
+    // multi-MIN combined check: its terms, serialized (see PlaqueIcebergMultiScanFilter; nullable)
+    private String plaqueMulti;
 
     public ExternalDatasetProjectionFiltrationInfo(ARecordType projectedType,
             Map<String, FunctionCallInformation> sourceInformationMap, Map<ILogicalExpression, ARecordType> filterPaths,
@@ -176,6 +178,15 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
         plaqueRowTestGroupField = other.plaqueRowTestGroupField;
         plaqueScanGroupField = other.plaqueScanGroupField;
         plaqueScanFlush = other.plaqueScanFlush;
+        plaqueMulti = other.plaqueMulti;
+    }
+
+    public void setPlaqueMulti(String terms) {
+        plaqueMulti = terms;
+    }
+
+    public String getPlaqueMulti() {
+        return plaqueMulti;
     }
 
     public String getPlaqueScanHandle() {
@@ -254,7 +265,7 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
                 && Objects.equals(plaqueRowTestHandle, otherInfo.plaqueRowTestHandle)
                 && plaqueRowTestIsMax == otherInfo.plaqueRowTestIsMax
                 && Objects.equals(plaqueRowTestField, otherInfo.plaqueRowTestField)
-                && plaqueScanFlush == otherInfo.plaqueScanFlush;
+                && plaqueScanFlush == otherInfo.plaqueScanFlush && Objects.equals(plaqueMulti, otherInfo.plaqueMulti);
     }
 
     @Override
@@ -291,6 +302,10 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
             writer.append(" plaque-row-test: ");
             writer.append(plaqueRowTestString());
         }
+        if (plaqueMulti != null) {
+            writer.append(" plaque-multi: ");
+            writer.append(plaqueMulti);
+        }
     }
 
     @Override
@@ -320,6 +335,9 @@ public class ExternalDatasetProjectionFiltrationInfo implements IProjectionFiltr
         }
         if (plaqueRowTestHandle != null) {
             generator.writeStringField("plaque-row-test", plaqueRowTestString());
+        }
+        if (plaqueMulti != null) {
+            generator.writeStringField("plaque-multi", plaqueMulti);
         }
     }
 

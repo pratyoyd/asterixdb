@@ -30,11 +30,56 @@ public class PlaqueAggregatePOperator extends AggregatePOperator {
     private final boolean propagationEnabled;
     private final int propagationInterval;
 
+    /** multi-MIN: per expression its handle, or null for a plain aggregate (a repeat); null for one MIN / MAX */
+    private final String[] handles;
+    private final boolean[] isMaxes;
+    /** multi-MIN: the column each expression was found to aggregate, checked again at job generation */
+    private final org.apache.hyracks.algebricks.core.algebra.base.LogicalVariable[] handleVars;
+
     public PlaqueAggregatePOperator(String handle, boolean isMax, boolean propagationEnabled, int propagationInterval) {
         this.handle = handle;
         this.isMax = isMax;
         this.propagationEnabled = propagationEnabled;
         this.propagationInterval = propagationInterval;
+        this.handles = null;
+        this.isMaxes = null;
+        this.handleVars = null;
+    }
+
+    /** One aggregate with several MIN / MAX, each learning its own best value under its own handle. */
+    public PlaqueAggregatePOperator(String[] handles, boolean[] isMaxes,
+            org.apache.hyracks.algebricks.core.algebra.base.LogicalVariable[] handleVars, boolean propagationEnabled,
+            int propagationInterval) {
+        this.handle = null;
+        this.isMax = false;
+        this.handles = handles;
+        this.isMaxes = isMaxes;
+        this.handleVars = handleVars;
+        this.propagationEnabled = propagationEnabled;
+        this.propagationInterval = propagationInterval;
+    }
+
+    private boolean handlesFit(List<Mutable<ILogicalExpression>> expressions) {
+        boolean fit = expressions.size() == handles.length;
+        for (int i = 0; fit && i < handles.length; i++) {
+            ILogicalExpression e = expressions.get(i).getValue();
+            if (!(e instanceof AggregateFunctionCallExpression)) {
+                fit = false;
+                break;
+            }
+            AggregateFunctionCallExpression f = (AggregateFunctionCallExpression) e;
+            FunctionIdentifier fid = f.getFunctionIdentifier();
+            ILogicalExpression arg = f.getArguments().isEmpty() ? null : f.getArguments().get(0).getValue();
+            fit = (isMaxes[i] ? fid.equals(BuiltinFunctions.LOCAL_SQL_MAX) : fid.equals(BuiltinFunctions.LOCAL_SQL_MIN))
+                    && arg instanceof org.apache.hyracks.algebricks.core.algebra.expressions.VariableReferenceExpression
+                    && ((org.apache.hyracks.algebricks.core.algebra.expressions.VariableReferenceExpression) arg)
+                            .getVariableReference().equals(handleVars[i]);
+        }
+        if (!fit) {
+            java.util.logging.Logger.getLogger(PlaqueAggregatePOperator.class.getName()).warning(
+                    "PLAQUE_MULTI aggregate learns nothing: its expressions changed after the rewrite: " + expressions);
+        }
+        return fit;
     }
 
     @Override
@@ -48,10 +93,20 @@ public class PlaqueAggregatePOperator extends AggregatePOperator {
 
         IExpressionRuntimeProvider exprProvider = context.getExpressionRuntimeProvider();
         ILogicalOperator inputOp = aggOp.getInputs().get(0).getValue();
+        // multi-MIN: if a rule changed the expressions since the handles were given out, a handle could learn from
+        // another column than the one the checks judge by it; then no expression learns (every check then drops
+        // only rows whose key has no build row, which is right whatever the aggregate)
+        boolean learn = handles == null || handlesFit(expressions);
 
         for (int i = 0; i < aggFactories.length; i++) {
             AggregateFunctionCallExpression aggFun = (AggregateFunctionCallExpression) expressions.get(i).getValue();
-            if (i > 0) {
+            if (handles != null && (handles[i] == null || !learn)) {
+                // multi-MIN: a repeat of an earlier expression, which learns for both
+                aggFactories[i] = exprProvider.createAggregateFunctionFactory(aggFun,
+                        context.getTypeEnvironment(inputOp), inputSchemas, context);
+                continue;
+            }
+            if (handles == null && i > 0) {
                 // the rule attaches only when every expression repeats the first (MIN(x), MIN(x)): the first one
                 // learns the best value, the repeats are plain aggregates so the best value is not reported twice.
                 // Any other aggregate here would see rows the filter removed, so it is refused, not computed.
@@ -77,7 +132,8 @@ public class PlaqueAggregatePOperator extends AggregatePOperator {
                     (IAType) context.getTypeEnvironment(inputOp).getType(aggFun.getArguments().get(0).getValue());
 
             aggFactories[i] = new PlaqueLocalAggregateEvaluatorFactory(scalarArgs, isMin, aggFun.getSourceLocation(),
-                    aggFieldType, handle, isMax, propagationEnabled, propagationInterval);
+                    aggFieldType, handles == null ? handle : handles[i], handles == null ? isMax : isMaxes[i],
+                    propagationEnabled, propagationInterval);
         }
 
         AggregateRuntimeFactory runtime = new AggregateRuntimeFactory(aggFactories);
@@ -89,6 +145,9 @@ public class PlaqueAggregatePOperator extends AggregatePOperator {
 
     @Override
     public String toString() {
+        if (handles != null) {
+            return "PLAQUE_AGGREGATE(multi " + java.util.Arrays.toString(handles) + ")";
+        }
         return "PLAQUE_AGGREGATE(" + (isMax ? "MAX" : "MIN") + ", " + handle + ")";
     }
 }

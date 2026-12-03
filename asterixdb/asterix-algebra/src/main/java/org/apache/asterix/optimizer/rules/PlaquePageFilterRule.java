@@ -2,6 +2,7 @@ package org.apache.asterix.optimizer.rules;
 
 import java.util.List;
 
+import org.apache.asterix.algebra.operators.physical.PlaqueMultiFilterPOperator;
 import org.apache.asterix.metadata.declared.DatasetDataSource;
 import org.apache.asterix.metadata.utils.DatasetUtil;
 import org.apache.asterix.om.functions.BuiltinFunctions;
@@ -11,6 +12,7 @@ import org.apache.asterix.om.types.ATypeTag;
 import org.apache.asterix.om.types.BuiltinType;
 import org.apache.asterix.om.types.IAType;
 import org.apache.asterix.om.utils.ConstantExpressionUtil;
+import org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory;
 import org.apache.asterix.runtime.projection.ColumnDatasetProjectionFiltrationInfo;
 import org.apache.asterix.runtime.projection.ExternalDatasetProjectionFiltrationInfo;
 import org.apache.commons.lang3.mutable.Mutable;
@@ -71,6 +73,10 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             return handleGroupByPageFilter(opRef, context);
         }
 
+        if (op.getOperatorTag() == LogicalOperatorTag.SELECT
+                && Boolean.TRUE.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_MULTI))) {
+            return handleMultiCheck(op, context.getPhysicalOptimizationConfig().getPlaqueScanFlush());
+        }
         if (op.getOperatorTag() == LogicalOperatorTag.SELECT) {
             return handleDistinctObserver(op, context.getPhysicalOptimizationConfig().getPlaqueScanFlush());
         }
@@ -104,6 +110,51 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
                 (Integer) observer.getAnnotations().get("plaque-distinct-notinmax"));
         info.setPlaqueScanFlush(scanFlush);
         observer.getAnnotations().put("plaque-page-filter-set", true);
+        return true;
+    }
+
+    /**
+     * Multi-MIN combined check: if only row-by-row operators lie between it and an Iceberg scan (it is the check
+     * point, not a copy above a join), the scan's reader gets the same check at the file level. A term whose column
+     * is not a top-level field of that scan has no bound there and counts as not dead.
+     */
+    private boolean handleMultiCheck(AbstractLogicalOperator check, boolean scanFlush) {
+        if (Boolean.TRUE.equals(check.getAnnotations().get("plaque-page-filter-set"))
+                || !(check.getPhysicalOperator() instanceof PlaqueMultiFilterPOperator)) {
+            return false;
+        }
+        check.getAnnotations().put("plaque-page-filter-set", true);
+        ILogicalOperator below = check.getInputs().get(0).getValue();
+        while (below.getOperatorTag() != LogicalOperatorTag.DATASOURCESCAN) {
+            if (!isRowWise(below.getOperatorTag())) {
+                return false;
+            }
+            below = below.getInputs().get(0).getValue();
+        }
+        PlaqueMultiFilterPOperator pop = (PlaqueMultiFilterPOperator) check.getPhysicalOperator();
+        List<LogicalVariable> vars = pop.getVars();
+        String[] fields = new String[vars.size()];
+        ExternalDatasetProjectionFiltrationInfo info = null;
+        for (int i = 0; i < fields.length; i++) {
+            String[] name = new String[1];
+            ExternalDatasetProjectionFiltrationInfo found =
+                    findIcebergScanInfo(check.getInputs().get(0).getValue(), vars.get(i), name);
+            if (found == null) {
+                continue;
+            }
+            if (info != null && info != found) {
+                return false;
+            }
+            info = found;
+            // the reader's option separates terms by ';' and their parts by ','
+            fields[i] = name[0].indexOf(',') >= 0 || name[0].indexOf(';') >= 0 ? null : name[0];
+        }
+        if (info == null) {
+            return false;
+        }
+        info.setPlaqueMulti(PlaqueMultiFilterRuntimeFactory.Term
+                .encode(pop.getTerms().toArray(new PlaqueMultiFilterRuntimeFactory.Term[0]), fields));
+        info.setPlaqueScanFlush(scanFlush);
         return true;
     }
 

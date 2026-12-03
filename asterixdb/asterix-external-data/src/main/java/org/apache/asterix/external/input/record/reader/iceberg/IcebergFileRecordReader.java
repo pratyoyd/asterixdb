@@ -105,6 +105,7 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     private PlaqueIcebergScanFilter plaqueScanFilter;
     private PlaqueIcebergGroupScanFilter plaqueGroupScanFilter;
     private PlaqueIcebergDistinctScanFilter plaqueDistinctFilter;
+    private PlaqueIcebergMultiScanFilter plaqueMultiFilter;
     private PlaqueIcebergRowTest plaqueRowTest;
     private int plaqueFilesSkipped;
     private int plaqueFilesFiltered;
@@ -186,6 +187,10 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
 
     void setPlaqueScanFilter(PlaqueIcebergScanFilter plaqueScanFilter) {
         this.plaqueScanFilter = plaqueScanFilter;
+    }
+
+    void setPlaqueMultiFilter(PlaqueIcebergMultiScanFilter plaqueMultiFilter) {
+        this.plaqueMultiFilter = plaqueMultiFilter;
     }
 
     void setPlaqueDistinctFilter(PlaqueIcebergDistinctScanFilter plaqueDistinctFilter) {
@@ -276,6 +281,13 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
             }
             recordsIterator = null;
         }
+        // PLAQUE multi-MIN: every MIN is saturated or its join's build rows are all dead
+        if (recordsIterator != null && plaqueMultiFilter != null && plaqueMultiFilter.allDone()) {
+            if (recordsIterator.hasNext()) {
+                plaqueFilesCut++;
+            }
+            recordsIterator = null;
+        }
 
         // iterator has more records
         if (recordsIterator != null && recordsIterator.hasNext()) {
@@ -328,6 +340,11 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         }
         if (plaqueRowTest != null) {
             plaqueRowTest.report(fileScanTasks.size());
+        }
+        if (plaqueMultiFilter != null) {
+            LOGGER.info("plaque iceberg multi scan: {} tasks, {} skipped by file bound ({}), {} left while open",
+                    fileScanTasks.size(), plaqueFilesSkipped, plaqueMultiFilter.counts(), plaqueFilesCut);
+            plaqueMultiFilter.close();
         }
         if (plaqueScanFilter != null || plaqueDistinctFilter != null || plaqueGroupScanFilter != null) {
             LOGGER.info(
@@ -416,6 +433,11 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
                 plaqueFilesFiltered++;
                 plaqueFilter = plaqueGroupScanFilter.rowGroupFilter(weakest);
             }
+        }
+        if (plaqueMultiFilter != null && plaqueMultiFilter.skip(task)) {
+            plaqueFilesSkipped++;
+            recordsIterator = null;
+            return;
         }
         if (plaqueDistinctFilter != null) {
             if (plaqueDistinctFilter.allSeen(task)) {

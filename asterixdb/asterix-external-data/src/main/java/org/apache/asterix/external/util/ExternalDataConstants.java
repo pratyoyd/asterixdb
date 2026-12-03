@@ -461,6 +461,8 @@ public class ExternalDataConstants {
         // PLAQUE DISTINCT filter: seen-set handle, column, seen-set kind and level, set by the compiler per query;
         // min and max are the column's bounds over the whole scan, added at scan planning when the manifests have them
         public static final String PLAQUE_DISTINCT_HANDLE = "plaqueDistinctHandle";
+        // multi-MIN combined check: its terms, serialized by the compiler (PlaqueIcebergMultiScanFilter)
+        public static final String PLAQUE_MULTI = "plaqueMulti";
         public static final String PLAQUE_DISTINCT_FIELD = "plaqueDistinctField";
         public static final String PLAQUE_DISTINCT_SET = "plaqueDistinctSet";
         public static final String PLAQUE_DISTINCT_LEVEL = "plaqueDistinctLevel";

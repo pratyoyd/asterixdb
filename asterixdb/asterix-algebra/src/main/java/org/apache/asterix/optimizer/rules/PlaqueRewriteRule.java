@@ -53,6 +53,13 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
     static final String PLAQUE_HANDLE = "plaque-handle";
     private static final String PLAQUE_CROSS_EXPR = "plaque-cross-expr";
     static final String PLAQUE_DISTINCT = "plaque-distinct";
+    /** the combined check of a multi-MIN aggregate (a SELECT) */
+    static final String PLAQUE_MULTI = "plaque-multi";
+    /** on a multi-MIN aggregate: the handles of its different MIN / MAX expressions */
+    static final String PLAQUE_MULTI_HANDLES = "plaque-multi-handles";
+    private static final String PLAQUE_MULTI_TRIED = "plaque-multi-tried";
+    private static final java.util.logging.Logger LOGGER =
+            java.util.logging.Logger.getLogger(PlaqueRewriteRule.class.getName());
 
     @Override
     public boolean rewritePre(Mutable<ILogicalOperator> opRef, IOptimizationContext context) {
@@ -115,7 +122,7 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
         }
 
         if (!allSameAggregate(aggOp.getExpressions())) {
-            return false;
+            return rewriteMultiMin(aggOp, physConf, context);
         }
 
         ILogicalExpression expr = aggOp.getExpressions().get(0).getValue();
@@ -204,6 +211,643 @@ public class PlaqueRewriteRule implements IAlgebraicRewriteRule {
             }
         }
         return true;
+    }
+
+    // ==================== Several MIN / MAX in one aggregate (multi-MIN) ====================
+
+    /** One different MIN / MAX of a multi-MIN aggregate. */
+    private static final class MultiTerm {
+        LogicalVariable var;
+        boolean isMax;
+        String handle;
+        /** index on the stream (0 = the aggregate's input) of the lowest operator where var is live */
+        int liveFrom = -1;
+        /** index on the stream of the join whose build side produces var and that can carry a helper, or -1 */
+        int joinIdx = -1;
+        LogicalVariable probeKey;
+        LogicalVariable buildKey;
+        boolean compositeKey;
+        String deadHandle;
+        String deadSetKind;
+        byte[] saturation;
+
+        boolean byValueAt(int pos) {
+            return pos <= liveFrom;
+        }
+
+        boolean byKeyAt(int pos, List<Mutable<ILogicalOperator>> stream, PlaqueRewriteRule rule)
+                throws AlgebricksException {
+            return keyAt(pos, stream, rule) != null;
+        }
+
+        /**
+         * The variable that holds the join key at stream position pos (below the join), or null. Below another
+         * join on the way that brings the key in from its build side, the key is replaced by the probe-side column
+         * that join equates it with (JOB 6a: title's key mk.movie_id is ci.movie_id below the join of ci with mk):
+         * every row that gets past that join has the same value in both.
+         */
+        LogicalVariable keyAt(int pos, List<Mutable<ILogicalOperator>> stream, PlaqueRewriteRule rule)
+                throws AlgebricksException {
+            if (joinIdx < 0 || pos <= joinIdx) {
+                return null;
+            }
+            LogicalVariable k = probeKey;
+            for (int s = joinIdx + 1; s < pos; s++) {
+                ILogicalOperator op = stream.get(s).getValue();
+                if (op.getOperatorTag() != LogicalOperatorTag.INNERJOIN
+                        || rule.variableProducedBelow(op.getInputs().get(0).getValue(), k)) {
+                    continue;
+                }
+                k = equatedProbeVariable((AbstractBinaryJoinOperator) op, k, rule);
+                if (k == null) {
+                    return null;
+                }
+            }
+            return rule.variableProducedBelow(stream.get(pos).getValue(), k) ? k : null;
+        }
+
+        /** A probe-side variable the join's condition equates with build-side variable k, or null. */
+        private static LogicalVariable equatedProbeVariable(AbstractBinaryJoinOperator join, LogicalVariable k,
+                PlaqueRewriteRule rule) throws AlgebricksException {
+            ILogicalExpression cond = join.getCondition().getValue();
+            List<ILogicalExpression> conjuncts = new ArrayList<>();
+            if (cond instanceof AbstractFunctionCallExpression && ((AbstractFunctionCallExpression) cond)
+                    .getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.AND)) {
+                for (Mutable<ILogicalExpression> a : ((AbstractFunctionCallExpression) cond).getArguments()) {
+                    conjuncts.add(a.getValue());
+                }
+            } else {
+                conjuncts.add(cond);
+            }
+            ILogicalOperator probe = join.getInputs().get(0).getValue();
+            for (ILogicalExpression c : conjuncts) {
+                if (!(c instanceof AbstractFunctionCallExpression) || !((AbstractFunctionCallExpression) c)
+                        .getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.EQ)) {
+                    continue;
+                }
+                List<Mutable<ILogicalExpression>> args = ((AbstractFunctionCallExpression) c).getArguments();
+                for (int side = 0; side < 2; side++) {
+                    ILogicalExpression a = args.get(side).getValue();
+                    ILogicalExpression b = args.get(1 - side).getValue();
+                    if (a.getExpressionTag() == LogicalExpressionTag.VARIABLE
+                            && b.getExpressionTag() == LogicalExpressionTag.VARIABLE
+                            && ((VariableReferenceExpression) a).getVariableReference().equals(k)
+                            && rule.variableProducedBelow(probe,
+                                    ((VariableReferenceExpression) b).getVariableReference())) {
+                        return ((VariableReferenceExpression) b).getVariableReference();
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private boolean notMulti(AggregateOperator aggOp, String reason) {
+        LOGGER.warning("PLAQUE_MULTI not attached: " + reason);
+        return false;
+    }
+
+    /**
+     * An aggregate of several different MIN / MAX (JOB 6a: MIN(k.keyword), MIN(n.name), MIN(t.title)). Each
+     * different expression gets its own best value. One combined check is put as low on the probe stream (input 0
+     * of each join, down to the scan) as every MIN can be judged: by its own value where that column is on the row,
+     * or by the join key below the join whose build side brings the column in, where that join's helper keeps the
+     * dead keys. A copy of the check sits on the probe input of every such join above it. The check drops a row only
+     * when every MIN is dead or saturated for it, or some MIN table's build side has no row with its key. See
+     * plaque/2026_12_03_PLAQUE_MULTI_MIN_LLD.md.
+     */
+    private boolean rewriteMultiMin(AggregateOperator aggOp, PhysicalOptimizationConfig physConf,
+            IOptimizationContext context) throws AlgebricksException {
+        if (aggOp.getAnnotations().containsKey(PLAQUE_MULTI_TRIED)) {
+            return false;
+        }
+        aggOp.getAnnotations().put(PLAQUE_MULTI_TRIED, true);
+        List<Mutable<ILogicalExpression>> exprs = aggOp.getExpressions();
+        String[] handles = new String[exprs.size()];
+        boolean[] isMaxes = new boolean[exprs.size()];
+        List<MultiTerm> terms = new ArrayList<>();
+        for (int i = 0; i < exprs.size(); i++) {
+            ILogicalExpression e = exprs.get(i).getValue();
+            if (!(e instanceof AggregateFunctionCallExpression)) {
+                return false; // not an aggregate this path knows (no log: every aggregate of every query comes here)
+            }
+            AggregateFunctionCallExpression call = (AggregateFunctionCallExpression) e;
+            FunctionIdentifier fid = call.getFunctionIdentifier();
+            boolean isMax = fid.equals(BuiltinFunctions.LOCAL_SQL_MAX);
+            if (!isMax && !fid.equals(BuiltinFunctions.LOCAL_SQL_MIN)) {
+                return false;
+            }
+            if (call.getArguments().size() != 1
+                    || !(call.getArguments().get(0).getValue() instanceof VariableReferenceExpression)) {
+                return notMulti(aggOp, "MIN / MAX of an expression, not of a column: " + e);
+            }
+            LogicalVariable v =
+                    ((VariableReferenceExpression) call.getArguments().get(0).getValue()).getVariableReference();
+            isMaxes[i] = isMax;
+            MultiTerm same = null;
+            for (MultiTerm t : terms) {
+                if (t.var.equals(v) && t.isMax == isMax) {
+                    same = t;
+                }
+            }
+            if (same != null) {
+                continue; // a repeat: computed as a plain aggregate, judged by the first one's term
+            }
+            MultiTerm t = new MultiTerm();
+            t.var = v;
+            t.isMax = isMax;
+            t.handle = "plaque-" + context.newVar();
+            handles[i] = t.handle;
+            terms.add(t);
+        }
+        if (terms.size() < 2) {
+            return false;
+        }
+
+        // the probe stream: input 0 from the aggregate down to the scan
+        List<Mutable<ILogicalOperator>> stream = new ArrayList<>();
+        Mutable<ILogicalOperator> ref = aggOp.getInputs().get(0);
+        while (true) {
+            ILogicalOperator op = ref.getValue();
+            LogicalOperatorTag tag = op.getOperatorTag();
+            stream.add(ref);
+            if (tag == LogicalOperatorTag.DATASOURCESCAN) {
+                break;
+            }
+            if (tag != LogicalOperatorTag.ASSIGN && tag != LogicalOperatorTag.PROJECT
+                    && tag != LogicalOperatorTag.EXCHANGE && tag != LogicalOperatorTag.SELECT
+                    && tag != LogicalOperatorTag.INNERJOIN || op.getInputs().isEmpty()) {
+                return notMulti(aggOp, tag + " on the probe stream");
+            }
+            ref = op.getInputs().get(0);
+        }
+
+        String step = physConf.getPlaqueHelper();
+        boolean helpers = "b".equals(step) || "c1".equals(step) || "c2".equals(step);
+        for (MultiTerm t : terms) {
+            for (int s = stream.size() - 1; s >= 0; s--) {
+                ILogicalOperator op = stream.get(s).getValue();
+                if (!variableProducedBelow(op, t.var)) {
+                    continue;
+                }
+                t.liveFrom = s;
+                if (op.getOperatorTag() == LogicalOperatorTag.INNERJOIN
+                        && !variableProducedBelow(op.getInputs().get(0).getValue(), t.var)) {
+                    if (!helpers) {
+                        // LLD section 2: without a helper step a MIN brought in by a join's build side has no key
+                        // term, so the query is not attached
+                        return notMulti(aggOp,
+                                "helper step " + step + " and MIN column " + t.var + " comes from a join's build side");
+                    }
+                    multiKey(t, (AbstractBinaryJoinOperator) op, s);
+                }
+                break;
+            }
+            if (t.liveFrom < 0) {
+                return notMulti(aggOp, "MIN column " + t.var + " is not on the probe stream");
+            }
+        }
+
+        // the check point: the lowest position where every term can be judged
+        int checkIdx = -1;
+        for (int s = stream.size() - 1; s >= 0 && checkIdx < 0; s--) {
+            boolean all = true;
+            for (MultiTerm t : terms) {
+                all &= t.byValueAt(s) || t.byKeyAt(s, stream, this);
+            }
+            if (all) {
+                checkIdx = s;
+            }
+        }
+        if (checkIdx < 0) {
+            return notMulti(aggOp, "no position on the stream where every MIN can be judged");
+        }
+
+        // helpers on the joins whose key is used by the check (below them) and the copies on their probe inputs
+        java.util.Map<Integer, List<MultiTerm>> byJoin = new java.util.TreeMap<>();
+        for (MultiTerm t : terms) {
+            if (t.joinIdx >= 0 && t.joinIdx < checkIdx) {
+                byJoin.computeIfAbsent(t.joinIdx, k -> new ArrayList<>()).add(t);
+            } else {
+                t.joinIdx = -1; // judged by value wherever a check is
+            }
+        }
+        List<Integer> positions = new ArrayList<>();
+        positions.add(checkIdx);
+        // a copy is worth having only where a join lies between it and the check below it: there, rows have met
+        // build rows (and keys have died) since they were last checked
+        int lowerCheck = checkIdx;
+        for (int j : new java.util.TreeSet<>(byJoin.keySet()).descendingSet()) {
+            boolean joinBetween = false;
+            for (int s = j + 1; s < lowerCheck; s++) {
+                joinBetween |= stream.get(s).getValue().getOperatorTag() == LogicalOperatorTag.INNERJOIN;
+            }
+            if (joinBetween) {
+                positions.add(j + 1);
+                lowerCheck = j + 1;
+            }
+        }
+        for (List<MultiTerm> group : byJoin.values()) {
+            String deadHandle = "plaque-helper-" + context.newVar();
+            for (MultiTerm t : group) {
+                t.deadHandle = deadHandle;
+                t.deadSetKind = physConf.getPlaqueDistinctSet();
+            }
+        }
+        for (MultiTerm t : terms) {
+            t.saturation = multiSaturation(aggOp.getInputs().get(0).getValue(), t.var, t.isMax);
+        }
+        // every check is worked out on the plan as it is, before anything is inserted (an inserted check would
+        // stand where a join was, and the key of a term could no longer be followed through that join)
+        List<List<LogicalVariable>> checkVars = new ArrayList<>();
+        List<List<org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory.Term>> checkTerms =
+                new ArrayList<>();
+        for (int pos : positions) {
+            List<LogicalVariable> vars = new ArrayList<>();
+            List<org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory.Term> rt =
+                    new ArrayList<>();
+            if (!prepareMultiCheck(stream, pos, terms, vars, rt)) {
+                return notMulti(aggOp, "a MIN column cannot be judged at the copy above "
+                        + stream.get(pos).getValue().getOperatorTag());
+            }
+            checkVars.add(vars);
+            checkTerms.add(rt);
+        }
+        String flush = physConf.getPlaqueDistinctFlush();
+        for (java.util.Map.Entry<Integer, List<MultiTerm>> e : byJoin.entrySet()) {
+            int j = e.getKey();
+            List<MultiTerm> group = e.getValue();
+            AbstractBinaryJoinOperator joinOp = (AbstractBinaryJoinOperator) stream.get(j).getValue();
+            MultiTerm first = group.get(0);
+            String deadHandle = first.deadHandle;
+            PlaqueHelperJobGenRule.Info info = new PlaqueHelperJobGenRule.Info();
+            info.answerVar = first.var;
+            info.probeKey = first.probeKey;
+            info.buildKey = first.buildKey;
+            info.config.step = step;
+            info.config.kind = first.isMax ? PlaqueJoinHelperFactory.MAX : PlaqueJoinHelperFactory.MIN;
+            info.config.answerHandle = first.handle;
+            info.config.deadHandle = deadHandle;
+            info.config.deadSetKind = physConf.getPlaqueDistinctSet();
+            info.config.leftOuter = false;
+            info.config.walkEvery = physConf.getPlaqueHelperWalk();
+            info.config.maxKeys = physConf.getPlaqueHelperMaxKeys();
+            info.config.maxList = physConf.getPlaqueHelperMaxList();
+            info.config.bloomBits = physConf.getPlaqueHelperBloomBits();
+            info.config.propagation = physConf.getPlaquePropagation();
+            info.config.propagationInterval = physConf.getPlaquePropagationInterval();
+            info.config.multi = true;
+            // a joined key is dead only if every joined row reaches the aggregate: nothing but operators that keep
+            // rows (or the checks, which drop only rows that improve no MIN) between the join and the aggregate
+            boolean keeps = !first.compositeKey;
+            for (int s = j - 1; s >= 0 && keeps; s--) {
+                ILogicalOperator op = stream.get(s).getValue();
+                LogicalOperatorTag tag = op.getOperatorTag();
+                keeps = tag == LogicalOperatorTag.ASSIGN || tag == LogicalOperatorTag.PROJECT
+                        || tag == LogicalOperatorTag.EXCHANGE;
+            }
+            info.config.joinDeath = keeps;
+            if (group.size() > 1) {
+                int n = group.size() - 1;
+                info.moreAnswerVars = new ArrayList<>();
+                info.config.moreAnswerHandles = new String[n];
+                info.config.moreIsMax = new boolean[n];
+                for (int i = 0; i < n; i++) {
+                    MultiTerm t = group.get(i + 1);
+                    info.moreAnswerVars.add(t.var);
+                    info.config.moreAnswerHandles[i] = t.handle;
+                    info.config.moreIsMax[i] = t.isMax;
+                }
+            }
+            joinOp.getAnnotations().put(PlaqueHelperJobGenRule.PLAQUE_HELPER, info);
+        }
+        // rows the checks keep must reach the aggregate without waiting in a join's result frame
+        for (int s = checkIdx - 1; s >= 0; s--) {
+            ILogicalOperator op = stream.get(s).getValue();
+            if (op.getOperatorTag() == LogicalOperatorTag.INNERJOIN) {
+                op.getAnnotations().put(OperatorAnnotations.FLUSH_PROBE_OUTPUT, flush.contains("j"));
+            }
+        }
+
+        StringBuilder where = new StringBuilder();
+        for (int c = 0; c < positions.size(); c++) {
+            int pos = positions.get(c);
+            ILogicalOperator below = stream.get(pos).getValue();
+            insertMultiCheck(aggOp, stream.get(pos), checkVars.get(c), checkTerms.get(c), c, context);
+            where.append(c == 0 ? "check above " : ", copy above ").append(below.getOperatorTag());
+        }
+
+        aggOp.getAnnotations().put(PLAQUE_AGGREGATE, true);
+        List<String> handleList = new ArrayList<>();
+        for (MultiTerm t : terms) {
+            handleList.add(t.handle);
+        }
+        aggOp.getAnnotations().put(PLAQUE_MULTI_HANDLES, handleList);
+        LogicalVariable[] handleVars = new LogicalVariable[exprs.size()];
+        for (int i = 0; i < exprs.size(); i++) {
+            handleVars[i] = ((VariableReferenceExpression) ((AggregateFunctionCallExpression) exprs.get(i).getValue())
+                    .getArguments().get(0).getValue()).getVariableReference();
+        }
+        aggOp.setPhysicalOperator(new PlaqueAggregatePOperator(handles, isMaxes, handleVars,
+                physConf.getPlaquePropagation(), physConf.getPlaquePropagationInterval()));
+        context.computeAndSetTypeEnvironmentForOperator(aggOp);
+        LOGGER.warning("PLAQUE_MULTI attached: " + terms.size() + " MINs, " + byJoin.size() + " helpers, " + where);
+        return true;
+    }
+
+    /** Records on t the key of join j (on the stream at index s) if a helper can sit there; else t stays by value. */
+    private void multiKey(MultiTerm t, AbstractBinaryJoinOperator joinOp, int s) throws AlgebricksException {
+        if (joinOp.getAnnotations().containsKey(PLAQUE_CROSS_EXPR)
+                || joinOp.getAnnotations().containsKey(PLAQUE_THETA_JOIN)
+                || joinOp.getAnnotations().containsKey(PlaqueHelperJobGenRule.PLAQUE_HELPER)) {
+            LOGGER.warning("PLAQUE_MULTI: join of " + t.var + " already carries another PLAQUE piece; by value");
+            return;
+        }
+        ILogicalExpression cond = joinOp.getCondition().getValue();
+        List<ILogicalExpression> conjuncts = new ArrayList<>();
+        if (cond.getExpressionTag() == LogicalExpressionTag.FUNCTION_CALL && ((AbstractFunctionCallExpression) cond)
+                .getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.AND)) {
+            for (Mutable<ILogicalExpression> a : ((AbstractFunctionCallExpression) cond).getArguments()) {
+                conjuncts.add(a.getValue());
+            }
+        } else {
+            conjuncts.add(cond);
+        }
+        ILogicalOperator probeInput = joinOp.getInputs().get(0).getValue();
+        ILogicalOperator buildInput = joinOp.getInputs().get(1).getValue();
+        LogicalVariable probeKey = null;
+        LogicalVariable buildKey = null;
+        for (ILogicalExpression c : conjuncts) {
+            if (c.getExpressionTag() != LogicalExpressionTag.FUNCTION_CALL) {
+                probeKey = null;
+                break;
+            }
+            AbstractFunctionCallExpression eq = (AbstractFunctionCallExpression) c;
+            if (!eq.getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.EQ) || eq.getArguments().size() != 2
+                    || eq.getArguments().get(0).getValue().getExpressionTag() != LogicalExpressionTag.VARIABLE
+                    || eq.getArguments().get(1).getValue().getExpressionTag() != LogicalExpressionTag.VARIABLE) {
+                probeKey = null;
+                break;
+            }
+            LogicalVariable v0 =
+                    ((VariableReferenceExpression) eq.getArguments().get(0).getValue()).getVariableReference();
+            LogicalVariable v1 =
+                    ((VariableReferenceExpression) eq.getArguments().get(1).getValue()).getVariableReference();
+            if (probeKey != null) {
+                continue;
+            }
+            if (variableProducedBelow(probeInput, v0) && variableProducedBelow(buildInput, v1)) {
+                probeKey = v0;
+                buildKey = v1;
+            } else if (variableProducedBelow(probeInput, v1) && variableProducedBelow(buildInput, v0)) {
+                probeKey = v1;
+                buildKey = v0;
+            }
+        }
+        if (probeKey == null) {
+            LOGGER.warning("PLAQUE_MULTI: join of " + t.var + " is not an equi-join of columns (" + cond
+                    + "); judged by value above it");
+            return;
+        }
+        // several key pairs: the helper keys on one column, so every pair must name the same build column (JOB's
+        // repeated equalities, mk.movie_id = t.id AND mi.movie_id = t.id); with two build columns, build rows that
+        // share the first column's value but differ in the second sit in different copies and slots, and a key
+        // could be called dead while another copy still has a live row for it
+        for (ILogicalExpression c : conjuncts) {
+            AbstractFunctionCallExpression eq = (AbstractFunctionCallExpression) c;
+            for (Mutable<ILogicalExpression> a : eq.getArguments()) {
+                LogicalVariable v = ((VariableReferenceExpression) a.getValue()).getVariableReference();
+                if (variableProducedBelow(buildInput, v) && !v.equals(buildKey)) {
+                    LOGGER.warning("PLAQUE_MULTI: join of " + t.var + " has keys on two build columns (" + cond
+                            + "); judged by value above it");
+                    return;
+                }
+            }
+        }
+        t.joinIdx = s;
+        t.probeKey = probeKey;
+        t.buildKey = buildKey;
+        t.compositeKey = conjuncts.size() > 1;
+    }
+
+    /**
+     * Pairs of always-true null tests, one per check, each with its own inner test, so that no two checks share a
+     * subexpression (a shared one is computed once as a column below both). From the fourth check on they repeat,
+     * which costs a column, not correctness.
+     */
+    private static final FunctionIdentifier[][] MULTI_TESTS =
+            { { BuiltinFunctions.IS_NULL, BuiltinFunctions.IS_UNKNOWN },
+                    { BuiltinFunctions.IS_MISSING, BuiltinFunctions.IS_NULL },
+                    { BuiltinFunctions.IS_UNKNOWN, BuiltinFunctions.IS_NULL } };
+
+    /** The variables and terms of the check at stream position pos; false if some term cannot be judged there. */
+    private boolean prepareMultiCheck(List<Mutable<ILogicalOperator>> stream, int pos, List<MultiTerm> terms,
+            List<LogicalVariable> vars,
+            List<org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory.Term> rt)
+            throws AlgebricksException {
+        for (MultiTerm t : terms) {
+            org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory.Term r =
+                    new org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory.Term();
+            LogicalVariable key = t.deadHandle == null ? null : t.keyAt(pos, stream, this);
+            if (t.byValueAt(pos)) {
+                vars.add(t.var);
+                r.byKey = false;
+            } else if (key != null) {
+                vars.add(key);
+                r.byKey = true;
+                r.deadHandle = t.deadHandle;
+                r.deadSetKind = t.deadSetKind;
+            } else {
+                return false;
+            }
+            r.tauHandle = t.handle;
+            r.isMax = t.isMax;
+            r.saturation = t.saturation;
+            rt.add(r);
+        }
+        return true;
+    }
+
+    /** Inserts the combined check with the given variables and terms above the operator ref points to. */
+    private void insertMultiCheck(AggregateOperator aggOp, Mutable<ILogicalOperator> ref, List<LogicalVariable> vars,
+            List<org.apache.asterix.runtime.operators.plaque.PlaqueMultiFilterRuntimeFactory.Term> rt, int copy,
+            IOptimizationContext context) throws AlgebricksException {
+        // the condition is never evaluated; it is true for every row and mentions each variable, so that the
+        // optimizer keeps each as a column of its own (see createPlaqueDistinctSelect)
+        FunctionIdentifier[] test = MULTI_TESTS[copy % MULTI_TESTS.length];
+        List<Mutable<ILogicalExpression>> conj = new ArrayList<>();
+        Set<LogicalVariable> seen = new HashSet<>();
+        for (LogicalVariable v : vars) {
+            if (!seen.add(v)) {
+                continue;
+            }
+            ILogicalExpression inner =
+                    new ScalarFunctionCallExpression(BuiltinFunctions.getBuiltinFunctionInfo(test[0]),
+                            new MutableObject<>(new VariableReferenceExpression(v)));
+            ILogicalExpression outer = new ScalarFunctionCallExpression(
+                    BuiltinFunctions.getBuiltinFunctionInfo(test[1]), new MutableObject<>(inner));
+            conj.add(new MutableObject<>(new ScalarFunctionCallExpression(
+                    BuiltinFunctions.getBuiltinFunctionInfo(BuiltinFunctions.NOT), new MutableObject<>(outer))));
+        }
+        ILogicalExpression cond = conj.size() == 1 ? conj.get(0).getValue()
+                : new ScalarFunctionCallExpression(
+                        BuiltinFunctions.getBuiltinFunctionInfo(AlgebricksBuiltinFunctions.AND), conj);
+        ILogicalOperator below = ref.getValue();
+        SelectOperator select = new SelectOperator(new MutableObject<>(cond));
+        select.setSourceLocation(aggOp.getSourceLocation());
+        select.setExecutionMode(((AbstractLogicalOperator) below).getExecutionMode());
+        select.getAnnotations().put(PLAQUE_MULTI, true);
+        select.setPhysicalOperator(
+                new org.apache.asterix.algebra.operators.physical.PlaqueMultiFilterPOperator(vars, rt));
+        select.getInputs().add(new MutableObject<>(below));
+        ref.setValue(select);
+        context.computeAndSetTypeEnvironmentForOperator(select);
+    }
+
+    /**
+     * The best value the query's WHERE allows for v, serialized with its type tag, or null: a top-level conjunct
+     * v = c, or an OR of v = c1, v = c2, ... (an IN list), in a SELECT above the operator that produces v. Every row
+     * reaching the aggregate passed that SELECT, so a MIN cannot go below the smallest constant (MAX: the largest).
+     */
+    private byte[] multiSaturation(ILogicalOperator root, LogicalVariable v, boolean isMax) throws AlgebricksException {
+        ILogicalExpression producer = producerExpression(root, v);
+        List<ILogicalExpression> conds = new ArrayList<>();
+        collectSelectsOver(root, v, conds);
+        for (ILogicalExpression cond : conds) {
+            List<ILogicalExpression> conjuncts = new ArrayList<>();
+            if (cond instanceof AbstractFunctionCallExpression && ((AbstractFunctionCallExpression) cond)
+                    .getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.AND)) {
+                for (Mutable<ILogicalExpression> a : ((AbstractFunctionCallExpression) cond).getArguments()) {
+                    conjuncts.add(a.getValue());
+                }
+            } else {
+                conjuncts.add(cond);
+            }
+            for (ILogicalExpression c : conjuncts) {
+                List<org.apache.asterix.om.base.IAObject> consts = new ArrayList<>();
+                if (!(c instanceof AbstractFunctionCallExpression)) {
+                    continue;
+                }
+                AbstractFunctionCallExpression f = (AbstractFunctionCallExpression) c;
+                boolean ok;
+                if (f.getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.OR)) {
+                    ok = !f.getArguments().isEmpty();
+                    for (Mutable<ILogicalExpression> a : f.getArguments()) {
+                        ok &= eqConstant(a.getValue(), v, producer, consts);
+                    }
+                } else {
+                    ok = eqConstant(c, v, producer, consts);
+                }
+                if (ok && !consts.isEmpty()) {
+                    byte[] s = extreme(consts, isMax);
+                    if (s != null) {
+                        return s;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Adds c to consts if e is v = c (or the field access that produces v = c) with c a non-null constant. */
+    private static boolean eqConstant(ILogicalExpression e, LogicalVariable v, ILogicalExpression producer,
+            List<org.apache.asterix.om.base.IAObject> consts) {
+        if (!(e instanceof AbstractFunctionCallExpression)) {
+            return false;
+        }
+        AbstractFunctionCallExpression f = (AbstractFunctionCallExpression) e;
+        if (!f.getFunctionIdentifier().equals(AlgebricksBuiltinFunctions.EQ) || f.getArguments().size() != 2) {
+            return false;
+        }
+        for (int side = 0; side < 2; side++) {
+            ILogicalExpression a = f.getArguments().get(side).getValue();
+            ILogicalExpression b = f.getArguments().get(1 - side).getValue();
+            boolean isV = a.getExpressionTag() == LogicalExpressionTag.VARIABLE
+                    && ((VariableReferenceExpression) a).getVariableReference().equals(v)
+                    || producer != null && producer.equals(a);
+            if (isV && b.getExpressionTag() == LogicalExpressionTag.CONSTANT && ((ConstantExpression) b)
+                    .getValue() instanceof org.apache.asterix.om.constants.AsterixConstantValue) {
+                org.apache.asterix.om.base.IAObject o =
+                        ((org.apache.asterix.om.constants.AsterixConstantValue) ((ConstantExpression) b).getValue())
+                                .getObject();
+                org.apache.asterix.om.types.ATypeTag tag = o.getType().getTypeTag();
+                if (tag == org.apache.asterix.om.types.ATypeTag.NULL
+                        || tag == org.apache.asterix.om.types.ATypeTag.MISSING) {
+                    return false;
+                }
+                consts.add(o);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The smallest (MIN) or largest (MAX) constant, serialized with its tag; null if their types differ. */
+    private static byte[] extreme(List<org.apache.asterix.om.base.IAObject> consts, boolean isMax)
+            throws AlgebricksException {
+        try {
+            org.apache.hyracks.api.dataflow.value.IBinaryComparator cmp =
+                    new org.apache.asterix.dataflow.data.nontagged.comparators.AGenericAscBinaryComparatorFactory(
+                            org.apache.asterix.om.types.BuiltinType.ANY, org.apache.asterix.om.types.BuiltinType.ANY)
+                                    .createBinaryComparator();
+            org.apache.asterix.om.types.ATypeTag tag = consts.get(0).getType().getTypeTag();
+            byte[] best = null;
+            for (org.apache.asterix.om.base.IAObject o : consts) {
+                if (o.getType().getTypeTag() != tag) {
+                    return null;
+                }
+                org.apache.hyracks.data.std.util.ArrayBackedValueStorage buf =
+                        new org.apache.hyracks.data.std.util.ArrayBackedValueStorage();
+                org.apache.asterix.formats.nontagged.SerializerDeserializerProvider.INSTANCE
+                        .getSerializerDeserializer(org.apache.asterix.om.types.BuiltinType.ANY)
+                        .serialize(o, buf.getDataOutput());
+                byte[] b = java.util.Arrays.copyOf(buf.getByteArray(), buf.getLength());
+                if (best == null) {
+                    best = b;
+                } else {
+                    int c = cmp.compare(b, 0, b.length, best, 0, best.length);
+                    if (isMax ? c > 0 : c < 0) {
+                        best = b;
+                    }
+                }
+            }
+            return best;
+        } catch (org.apache.hyracks.api.exceptions.HyracksDataException e) {
+            throw new AlgebricksException(e);
+        }
+    }
+
+    /** The expression of the ASSIGN that produces v (below root), or null. */
+    private static ILogicalExpression producerExpression(ILogicalOperator op, LogicalVariable v) {
+        if (op.getOperatorTag() == LogicalOperatorTag.ASSIGN) {
+            AssignOperator a = (AssignOperator) op;
+            int i = a.getVariables().indexOf(v);
+            if (i >= 0) {
+                return a.getExpressions().get(i).getValue();
+            }
+        }
+        for (Mutable<ILogicalOperator> in : op.getInputs()) {
+            ILogicalExpression e = producerExpression(in.getValue(), v);
+            if (e != null) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** Conditions of the SELECTs below op (op included) whose input has v live: they lie between v and the root. */
+    private void collectSelectsOver(ILogicalOperator op, LogicalVariable v, List<ILogicalExpression> out)
+            throws AlgebricksException {
+        if (op.getOperatorTag() == LogicalOperatorTag.REPLICATE || op.getOperatorTag() == LogicalOperatorTag.SPLIT) {
+            return; // rows of the other consumers of the shared input never pass a SELECT on this branch
+        }
+        if (op.getOperatorTag() == LogicalOperatorTag.SELECT && !op.getAnnotations().containsKey(PLAQUE_MULTI)
+                && variableProducedBelow(op.getInputs().get(0).getValue(), v)) {
+            out.add(((SelectOperator) op).getCondition().getValue());
+        }
+        for (Mutable<ILogicalOperator> in : op.getInputs()) {
+            collectSelectsOver(in.getValue(), v, out);
+        }
     }
 
     // ==================== Helper structure ====================

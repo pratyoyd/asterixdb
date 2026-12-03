@@ -193,6 +193,16 @@ public abstract class PlaqueDistinctState {
     /** The build keys of the join that are not dead; null until every copy's keys are here. The reference is read
      *  without a lock (it is set once), the bitmap only under aliveLock. */
     private volatile Roaring64NavigableMap alive;
+    /** All build keys of the join (BIGINT), published with alive and never changed after; null until then. */
+    private volatile Roaring64NavigableMap buildKeys;
+    /** whether a multi-MIN check reads the build keys, so they are kept apart from the alive keys */
+    private volatile boolean keepBuildKeys;
+
+    /** Called by a multi-MIN helper or check before the build keys are complete: keep a copy of them. */
+    public void keepBuildKeys() {
+        keepBuildKeys = true;
+    }
+
     private volatile boolean allDead;
     private volatile boolean deadKeys;
     private volatile boolean scanTestsRows;
@@ -257,6 +267,35 @@ public abstract class PlaqueDistinctState {
 
     public boolean allDead() {
         return allDead;
+    }
+
+    /**
+     * Whether the join's build side certainly has no row with this key: by the build keys once every copy's keys
+     * are here (BIGINT keys), else by the Bloom filter. Unlike {@link #drops}, not true for keys that are only dead.
+     */
+    public boolean absent(byte[] b, int start, int len) {
+        Roaring64NavigableMap k = buildKeys;
+        if (k != null && isBigint(b, start, len)) {
+            return !k.contains(LongPointable.getLong(b, start + 1));
+        }
+        long[] f = bloom;
+        if (f == null || !PlaqueKeyHash.supported(b, start, len)) {
+            return false;
+        }
+        long h = PlaqueKeyHash.hash(b, start, len);
+        return !bloomGet(f, h) || !bloomGet(f, PlaqueKeyHash.second(h));
+    }
+
+    /** Whether the join's build side certainly has no BIGINT key from lo to hi; false while the keys are not known. */
+    public boolean noBuildKeyInRange(long lo, long hi) {
+        Roaring64NavigableMap k = buildKeys;
+        if (k == null || lo > hi) {
+            return false;
+        }
+        // rankLong fills a cache inside the bitmap on first use, so range queries take a lock; contains does not
+        synchronized (k) {
+            return k.rankLong(hi) == (lo == Long.MIN_VALUE ? 0 : k.rankLong(lo - 1));
+        }
     }
 
     public static void bloomSet(long[] bits, long h) {
@@ -422,6 +461,13 @@ public abstract class PlaqueDistinctState {
         if (keyPartSeen != null && alive == null && !keysUnusable && all(keyPartSeen)) {
             Roaring64NavigableMap keys = keysMerged;
             keysMerged = null;
+            if (keepBuildKeys) {
+                // the build keys themselves, for the multi-MIN check; never changed after this
+                Roaring64NavigableMap copy = newKeys();
+                copy.or(keys);
+                copy.rankLong(Long.MAX_VALUE); // fills the rank cache before other threads read the bitmap
+                buildKeys = copy;
+            }
             synchronized (aliveLock) {
                 // a key recorded before this line is removed by the walk below, a later one by noLongerAlive
                 alive = keys;

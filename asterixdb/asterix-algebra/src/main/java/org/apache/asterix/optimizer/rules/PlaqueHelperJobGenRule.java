@@ -37,9 +37,16 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
     private static final String DONE = "plaque-helper-done";
     private static final Logger LOGGER = Logger.getLogger(PlaqueHelperJobGenRule.class.getName());
 
-    /** Joins that passed their own check, by the topmost operator reached above them so far. */
-    private final Map<ILogicalOperator, HybridHashJoinPOperator> pending =
+    /**
+     * Joins that passed their own check, by the topmost operator reached above them so far. Several helpers of a
+     * multi-MIN aggregate can wait at one operator.
+     */
+    private final Map<ILogicalOperator, List<HybridHashJoinPOperator>> pending =
             java.util.Collections.synchronizedMap(new IdentityHashMap<>());
+
+    private void addPending(ILogicalOperator op, HybridHashJoinPOperator join) {
+        pending.computeIfAbsent(op, k -> new java.util.ArrayList<>()).add(join);
+    }
 
     /** What PlaqueRewriteRule found; kept on the join until this rule runs. */
     static final class Info implements IHashJoinHelperProvider {
@@ -47,12 +54,24 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
         LogicalVariable answerVar;
         LogicalVariable probeKey;
         LogicalVariable buildKey;
+        /** multi-MIN: further MIN / MAX columns of the same build side, or null */
+        List<LogicalVariable> moreAnswerVars;
 
         @Override
         public IHashJoinHelperFactory create(IOperatorSchema[] inputSchemas) {
             config.probeKeyIdx = inputSchemas[0].findVariable(probeKey);
             config.buildKeyIdx = inputSchemas[1].findVariable(buildKey);
             config.answerIdx = inputSchemas[1].findVariable(answerVar);
+            if (moreAnswerVars != null) {
+                config.moreAnswerIdx = new int[moreAnswerVars.size()];
+                for (int i = 0; i < config.moreAnswerIdx.length; i++) {
+                    config.moreAnswerIdx[i] = inputSchemas[1].findVariable(moreAnswerVars.get(i));
+                    if (config.moreAnswerIdx[i] < 0) {
+                        LOGGER.warning("PLAQUE_HELPER not attached, column missing at job generation: " + config);
+                        return null;
+                    }
+                }
+            }
             // a variable is missing when a CBO sampling query has cloned and reshaped the plan
             if (config.probeKeyIdx < 0 || config.buildKeyIdx < 0
                     || config.answerHandle != null && config.answerIdx < 0) {
@@ -80,9 +99,11 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
         boolean attached = false;
         // operators are visited inputs first, so a join waiting here is followed upwards one operator at a time
         for (Mutable<ILogicalOperator> input : op.getInputs()) {
-            HybridHashJoinPOperator waiting = pending.remove(input.getValue());
+            List<HybridHashJoinPOperator> waiting = pending.remove(input.getValue());
             if (waiting != null) {
-                attached |= followUp(op, waiting);
+                for (HybridHashJoinPOperator join : waiting) {
+                    attached |= followUp(op, join);
+                }
             }
         }
         return checkJoin(op) || attached;
@@ -98,15 +119,31 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
                 ? ownDistinct
                         && info.config.answerHandle.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_HANDLE))
                 : tag == LogicalOperatorTag.AGGREGATE
-                        && info.config.answerHandle.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_HANDLE));
+                        && (info.config.answerHandle.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_HANDLE))
+                                || info.config.multi
+                                        && op.getAnnotations()
+                                                .get(PlaqueRewriteRule.PLAQUE_MULTI_HANDLES) instanceof java.util.Collection
+                                        && ((java.util.Collection<?>) op.getAnnotations()
+                                                .get(PlaqueRewriteRule.PLAQUE_MULTI_HANDLES))
+                                                        .contains(info.config.answerHandle));
         if (learner) {
             join.setHelperProvider(info);
             return true;
         }
+        // a multi-MIN helper below the top join kills keys by τ only, so any operator that passes rows on (another
+        // join, a WHERE) may lie between it and the aggregate; with join-death only the operators that keep rows
+        boolean multiPasses = info.config.multi && !info.config.joinDeath && PlaqueRewriteRule.passesRowsThrough(op)
+                && tag != LogicalOperatorTag.LEFTOUTERJOIN;
+        // a combined check above a join-death helper would judge the join's own term by a key its row just made
+        // dead, and could drop that row before it reaches the aggregate
+        boolean multiCheck = tag == LogicalOperatorTag.SELECT
+                && Boolean.TRUE.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_MULTI));
         if (tag == LogicalOperatorTag.ASSIGN || tag == LogicalOperatorTag.PROJECT || tag == LogicalOperatorTag.EXCHANGE
-                || ownDistinct || tag == LogicalOperatorTag.SELECT
-                        && Boolean.TRUE.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_FILTER))) {
-            pending.put(op, join);
+                || ownDistinct || multiPasses
+                || tag == LogicalOperatorTag.SELECT
+                        && (Boolean.TRUE.equals(op.getAnnotations().get(PlaqueRewriteRule.PLAQUE_FILTER))
+                                || multiCheck && !info.config.joinDeath)) {
+            addPending(op, join);
         } else {
             LOGGER.warning("PLAQUE_HELPER not attached, " + tag + " between the join and the learner: " + info);
         }
@@ -126,6 +163,11 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
         Info info = (Info) marked;
         if (op.getPhysicalOperator() == null
                 || op.getPhysicalOperator().getOperatorTag() != PhysicalOperatorTag.HYBRID_HASH_JOIN) {
+            if (info.config.multi) {
+                LOGGER.warning("PLAQUE_HELPER not attached, the join is "
+                        + (op.getPhysicalOperator() == null ? null : op.getPhysicalOperator().getOperatorTag())
+                        + ", not a hybrid hash join: " + info);
+            }
             return false;
         }
         HybridHashJoinPOperator join = (HybridHashJoinPOperator) op.getPhysicalOperator();
@@ -134,8 +176,26 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
         Set<LogicalVariable> buildVars = new HashSet<>();
         VariableUtilities.getLiveVariables(op.getInputs().get(1).getValue(), buildVars);
         // input 0 is the probe side and input 1 the build side of a hybrid hash join
-        if (probeKeys.size() != 1 || buildKeys.size() != 1 || !probeKeys.get(0).equals(info.probeKey)
-                || !buildKeys.get(0).equals(info.buildKey) || !buildVars.contains(info.answerVar)) {
+        // a multi-MIN helper may sit on a join with several key pairs (a repeated equality): it keys on one pair,
+        // which only makes keys die later (a key dies when every build row with that one column's value is dead)
+        int pair = probeKeys.indexOf(info.probeKey);
+        boolean keysOk = info.config.multi
+                ? pair >= 0 && pair == buildKeys.indexOf(info.buildKey) && buildKeys.size() == probeKeys.size()
+                : probeKeys.size() == 1 && buildKeys.size() == 1 && probeKeys.get(0).equals(info.probeKey)
+                        && buildKeys.get(0).equals(info.buildKey);
+        if (info.config.multi && probeKeys.size() > 1) {
+            // a joined row met only the build rows that agree on every key column, not all rows of its key
+            info.config.joinDeath = false;
+        }
+        if (info.config.multi && keysOk) {
+            for (LogicalVariable b : buildKeys) {
+                keysOk &= b.equals(info.buildKey); // see PlaqueRewriteRule.multiKey: one build column only
+            }
+        }
+        if (!keysOk || !buildVars.contains(info.answerVar)
+                || info.moreAnswerVars != null && !buildVars.containsAll(info.moreAnswerVars)) {
+            LOGGER.warning(
+                    "PLAQUE_HELPER not attached, join keys " + probeKeys + " / " + buildKeys + " do not fit: " + info);
             return false;
         }
         if (info.config.answerHandle == null) {
@@ -144,7 +204,7 @@ public class PlaqueHelperJobGenRule implements IAlgebraicRewriteRule {
             return true;
         }
         join.setHelperProviderCandidate(info);
-        pending.put(op, join);
+        addPending(op, join);
         return false;
     }
 }
