@@ -56,12 +56,12 @@ import org.junit.Before;
 import org.junit.Test;
 
 /**
- * The per-row WHERE test of the Iceberg reader, on a real table read through the reader's standard read path with the
+ * The per-row WHERE filter of the Iceberg reader, on a real table read through the reader's standard read path with the
  * residuals Iceberg's scan planning gives. Every test checks that no row the AsterixDB WHERE would keep is dropped
  * (the oracle below follows AsterixDB: a comparison with null is not true, -0.0 = 0.0, strings by UTF-16 unit), and,
  * where the two semantics agree, that the test drops exactly the other rows.
  */
-public class IcebergWhereRowTestTest {
+public class IcebergWhereRowFilterTest {
 
     private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
             Types.NestedField.optional(2, "q", Types.IntegerType.get()),
@@ -241,27 +241,27 @@ public class IcebergWhereRowTestTest {
         Types.StructType st = SCHEMA.asStruct();
         int[] g = new int[1];
         Assert.assertEquals(Expression.Operation.TRUE,
-                IcebergWhereRowTest.guard(Expressions.lessThan("s", "\uFFFD"), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.lessThan("s", "\uFFFD"), true, g, st).op());
         Assert.assertEquals(Expression.Operation.TRUE,
-                IcebergWhereRowTest.guard(Expressions.not(Expressions.lessThan("s", "\uFFFD")), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.not(Expressions.lessThan("s", "\uFFFD")), true, g, st).op());
         Assert.assertEquals(Expression.Operation.TRUE,
-                IcebergWhereRowTest.guard(Expressions.equal("x", -0.0), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.equal("x", -0.0), true, g, st).op());
         Assert.assertEquals(3, g[0]);
         // not guarded: a safe string literal, string equality, a zero on an integer column, a non-zero double
         Assert.assertEquals(Expression.Operation.LT,
-                IcebergWhereRowTest.guard(Expressions.lessThan("s", "m"), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.lessThan("s", "m"), true, g, st).op());
         Assert.assertEquals(Expression.Operation.EQ,
-                IcebergWhereRowTest.guard(Expressions.equal("s", "\uFFFD"), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.equal("s", "\uFFFD"), true, g, st).op());
         Assert.assertEquals(Expression.Operation.LT,
-                IcebergWhereRowTest.guard(Expressions.lessThan("q", 0), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.lessThan("q", 0), true, g, st).op());
         Assert.assertEquals(Expression.Operation.GT,
-                IcebergWhereRowTest.guard(Expressions.greaterThan("x", 0.5), true, g, st).op());
+                IcebergWhereRowFilter.guard(Expressions.greaterThan("x", 0.5), true, g, st).op());
         Assert.assertEquals(3, g[0]);
         // an unsafe term inside AND keeps the other term; under NOT inside OR it becomes false, not true
-        Expression and = IcebergWhereRowTest
+        Expression and = IcebergWhereRowFilter
                 .guard(Expressions.and(Expressions.lessThan("s", "\uFFFD"), Expressions.lessThan("q", 3)), true, g, st);
         Assert.assertEquals(Expression.Operation.LT, and.op());
-        Expression notOr = IcebergWhereRowTest.guard(
+        Expression notOr = IcebergWhereRowFilter.guard(
                 Expressions.not(Expressions.or(Expressions.lessThan("s", "\uFFFD"), Expressions.lessThan("q", 3))),
                 true, g, st);
         Assert.assertEquals("NOT(false OR q < 3)", Expression.Operation.NOT, notOr.op());
@@ -269,11 +269,11 @@ public class IcebergWhereRowTestTest {
 
     @Test
     public void anUnbindableFilterTestsNothing() throws Exception {
-        IcebergWhereRowTest test = new IcebergWhereRowTest();
+        IcebergWhereRowFilter test = new IcebergWhereRowFilter();
         Set<Integer> kept = new TreeSet<>();
         for (FileScanTask task : plan(Expressions.alwaysTrue())) {
             try (CloseableIterable<Record> rows =
-                    IcebergWhereRowTest.apply(test, test.filterFor(Expressions.lessThan("nope", 1)), open(task))) {
+                    IcebergWhereRowFilter.apply(test, test.filterFor(Expressions.lessThan("nope", 1)), open(task))) {
                 rows.forEach(r -> kept.add((Integer) r.getField("id")));
             }
         }
@@ -284,10 +284,10 @@ public class IcebergWhereRowTestTest {
 
     @Test
     public void noWhereMeansNoWrap() throws Exception {
-        IcebergWhereRowTest test = new IcebergWhereRowTest();
+        IcebergWhereRowFilter test = new IcebergWhereRowFilter();
         for (FileScanTask task : plan(Expressions.alwaysTrue())) {
             try (CloseableIterable<Record> rows = open(task)) {
-                Assert.assertSame(rows, IcebergWhereRowTest.apply(test, test.filterFor(task.residual()), rows));
+                Assert.assertSame(rows, IcebergWhereRowFilter.apply(test, test.filterFor(task.residual()), rows));
             }
         }
         Assert.assertEquals(2, test.tasksNoWhere());
@@ -297,7 +297,7 @@ public class IcebergWhereRowTestTest {
     @Test
     public void theReaderAppliesTheTestBeforeThePlaqueRowTest() throws Exception {
         // through the reader itself (standard read path), with a PLAQUE MAX row test on the same scan: the PLAQUE
-        // test must see only the rows the WHERE test kept
+        // test must see only the rows the WHERE filter kept
         Expression filter = Expressions.lessThan("q", 5);
         Map<String, String> c = new java.util.HashMap<>();
         c.put(org.apache.asterix.external.util.ExternalDataConstants.IcebergOptions.PLAQUE_ROW_TEST_HANDLE, "h");
@@ -308,7 +308,7 @@ public class IcebergWhereRowTestTest {
         org.mockito.Mockito.when(ctx.getJobletContext().getJobId()).thenReturn(JOB);
         PlaqueIcebergRowTest plaque = PlaqueIcebergRowTest.create(c, SCHEMA, ctx);
         Assert.assertNotNull(plaque);
-        IcebergWhereRowTest where = new IcebergWhereRowTest();
+        IcebergWhereRowFilter where = new IcebergWhereRowFilter();
         Set<Integer> kept = readThroughReader(filter, where, plaque);
         Set<Integer> expected = new TreeSet<>();
         for (int id = 0; id < ROWS; id++) {
@@ -319,7 +319,7 @@ public class IcebergWhereRowTestTest {
         Assert.assertEquals("Iceberg keeps q < 5 and the null rows (the SELECT drops those)", expected, kept);
         Assert.assertEquals(ROWS - DELETED.size(), where.tested());
         Assert.assertEquals(ROWS - DELETED.size() - expected.size(), where.dropped());
-        Assert.assertEquals("the PLAQUE test saw only the non-null rows the WHERE test kept",
+        Assert.assertEquals("the PLAQUE test saw only the non-null rows the WHERE filter kept",
                 expected.size() - nullRows(), plaque.tested());
         org.apache.asterix.runtime.operators.plaque.PlaqueThresholdRegistry.INSTANCE.removeJob(JOB);
     }
@@ -332,13 +332,13 @@ public class IcebergWhereRowTestTest {
 
     private static final org.apache.hyracks.api.job.JobId JOB = new org.apache.hyracks.api.job.JobId(987654777L);
 
-    private Set<Integer> readThroughReader(Expression filter, IcebergWhereRowTest where, PlaqueIcebergRowTest plaque)
+    private Set<Integer> readThroughReader(Expression filter, IcebergWhereRowFilter where, PlaqueIcebergRowTest plaque)
             throws Exception {
         IcebergFileIoDescriptor io = IcebergFileIoDescriptor.capture(table.io());
         Assert.assertNotNull("the local FileIO must be shippable", io);
         IcebergFileRecordReader reader =
                 new IcebergFileRecordReader(plan(filter), SCHEMA, SCHEMA, io, null, new java.util.HashMap<>(), null);
-        reader.setWhereRowTest(where);
+        reader.setWhereRowFilter(where);
         reader.setPlaqueRowTest(plaque);
         Set<Integer> ids = new TreeSet<>();
         try {
@@ -354,7 +354,7 @@ public class IcebergWhereRowTestTest {
     // ---- helpers ----
 
     private final class Result {
-        final IcebergWhereRowTest test = new IcebergWhereRowTest();
+        final IcebergWhereRowFilter test = new IcebergWhereRowFilter();
         final Set<Integer> kept = new TreeSet<>();
         final Set<Integer> where = new TreeSet<>();
 
@@ -374,7 +374,7 @@ public class IcebergWhereRowTestTest {
         Result r = new Result();
         for (FileScanTask task : plan(filter)) {
             try (CloseableIterable<Record> rows =
-                    IcebergWhereRowTest.apply(r.test, r.test.filterFor(task.residual()), open(task))) {
+                    IcebergWhereRowFilter.apply(r.test, r.test.filterFor(task.residual()), open(task))) {
                 rows.forEach(row -> r.kept.add((Integer) row.getField("id")));
             }
         }

@@ -46,10 +46,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * The per-row WHERE test of an Iceberg scan ({@code compiler.iceberg.rowfilter}): each decoded row is checked against
+ * The per-row WHERE filter of an Iceberg scan ({@code compiler.iceberg.rowfilter}): each decoded row is checked against
  * its file's residual (the part of the pushed-down WHERE that the file's partition does not settle) with Iceberg's own
  * row checker, as Iceberg's generic reader does, and a row that fails is dropped before it is converted into an
- * AsterixDB record. The SELECT above the scan stays, so the test only has to be no stronger than the WHERE:
+ * AsterixDB record. The SELECT above the scan stays, so the filter only has to be no stronger than the WHERE:
  * <ul>
  * <li>the pushed filter is already equal to or weaker than the WHERE (file and row-group skipping rely on this);</li>
  * <li>a null value makes Iceberg's comparisons true or false exactly where AsterixDB's WHERE drops the row too, or
@@ -62,7 +62,7 @@ import org.apache.logging.log4j.Logger;
  * </ul>
  * One instance per reader; not thread-safe.
  */
-final class IcebergWhereRowTest {
+final class IcebergWhereRowFilter {
     private static final Logger LOGGER = LogManager.getLogger();
 
     private long tested;
@@ -87,18 +87,21 @@ final class IcebergWhereRowTest {
         return residual;
     }
 
-    /** The rows of one task with the test applied; {@code rows} itself when {@code test} or {@code filter} is null. */
-    static CloseableIterable<Record> apply(IcebergWhereRowTest test, Expression filter,
+    /**
+     * The rows of one task with the filter applied; {@code rows} itself when {@code rowFilter} or {@code filter} is
+     * null.
+     */
+    static CloseableIterable<Record> apply(IcebergWhereRowFilter rowFilter, Expression filter,
             CloseableIterable<Record> rows) {
-        if (test == null || filter == null) {
+        if (rowFilter == null || filter == null) {
             return rows;
         }
-        TaskTest t = test.new TaskTest(filter);
+        TaskFilter t = rowFilter.new TaskFilter(filter);
         return CloseableIterable.filter(rows, t::keep);
     }
 
     /**
-     * Whether this test has dropped rows; a PLAQUE file check on the same scan then needs the early send, since the
+     * Whether this filter has dropped rows; a PLAQUE file check on the same scan then needs the early send, since the
      * scan's output frames fill more slowly.
      */
     boolean hasDropped() {
@@ -106,13 +109,13 @@ final class IcebergWhereRowTest {
     }
 
     /** The checker of one task, made on its first row from that row's type; it keeps every row if it cannot be made. */
-    private final class TaskTest {
+    private final class TaskFilter {
         private final Expression filter;
         private Evaluator evaluator;
         private InternalRecordWrapper wrapper;
         private boolean off;
 
-        TaskTest(Expression filter) {
+        TaskFilter(Expression filter) {
             this.filter = filter;
         }
 

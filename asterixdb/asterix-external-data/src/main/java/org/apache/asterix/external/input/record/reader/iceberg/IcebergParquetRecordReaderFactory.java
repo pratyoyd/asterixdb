@@ -171,7 +171,7 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
             reader.setPlaqueRowTest(
                     PlaqueIcebergRowTest.create(originalConfiguration, schemaAtSnapshot, context.getTaskContext()));
             if (Boolean.parseBoolean(originalConfiguration.get(CompilerProperties.COMPILER_ICEBERG_ROW_FILTER_KEY))) {
-                reader.setWhereRowTest(new IcebergWhereRowTest());
+                reader.setWhereRowFilter(new IcebergWhereRowFilter());
             }
             reader.setPlaqueScanFlush(Boolean
                     .parseBoolean(originalConfiguration.get(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FLUSH)));

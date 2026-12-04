@@ -87,18 +87,18 @@ public class PlaqueIcebergScanFlushTest {
     }
 
     @Test
-    public void aWhereTestAloneDoesNotSendEarly() throws Exception {
-        // the per-row WHERE test drops rows, but nothing above waits for news from this scan
+    public void aWhereFilterAloneDoesNotSendEarly() throws Exception {
+        // the per-row WHERE filter drops rows, but nothing above waits for news from this scan
         AtomicInteger calls = new AtomicInteger();
         IcebergFileRecordReader r = reader(true, false, calls, true);
-        r.setWhereRowTest(new IcebergWhereRowTest());
+        r.setWhereRowFilter(new IcebergWhereRowFilter());
         r.earlyFlushBeforeTask(1);
         Assert.assertEquals(0, calls.get());
     }
 
     @Test
-    public void aWhereTestWithAFileCheckSendsEarly() throws Exception {
-        // a PLAQUE file check reads a bound the kept rows update; the WHERE test makes frames fill slowly
+    public void aWhereFilterWithAFileCheckSendsEarly() throws Exception {
+        // a PLAQUE file check reads a bound the kept rows update; the WHERE filter makes frames fill slowly
         AtomicInteger calls = new AtomicInteger();
         IcebergFileRecordReader r = reader(true, false, calls, true);
         Map<String, String> c = new HashMap<>();
@@ -108,8 +108,8 @@ public class PlaqueIcebergScanFlushTest {
         PlaqueIcebergScanFilter filter = PlaqueIcebergScanFilter.create(c, SCHEMA, context());
         Assert.assertNotNull(filter);
         r.setPlaqueScanFilter(filter);
-        IcebergWhereRowTest where = new IcebergWhereRowTest();
-        r.setWhereRowTest(where);
+        IcebergWhereRowFilter where = new IcebergWhereRowFilter();
+        r.setWhereRowFilter(where);
         r.earlyFlushBeforeTask(1);
         Assert.assertEquals("nothing dropped yet (for example no WHERE): frames fill as before", 0, calls.get());
         dropOneRow(where);
@@ -118,18 +118,18 @@ public class PlaqueIcebergScanFlushTest {
         // and not with the setting off
         AtomicInteger off = new AtomicInteger();
         IcebergFileRecordReader r2 = reader(false, false, off, true);
-        r2.setWhereRowTest(where);
+        r2.setWhereRowFilter(where);
         r2.setPlaqueScanFilter(filter);
         r2.earlyFlushBeforeTask(1);
         Assert.assertEquals(0, off.get());
     }
 
-    /** Runs one row with k = 5 through the WHERE test with k &lt; 0, so that it has dropped a row. */
-    private static void dropOneRow(IcebergWhereRowTest where) {
+    /** Runs one row with k = 5 through the WHERE filter with k &lt; 0, so that it has dropped a row. */
+    private static void dropOneRow(IcebergWhereRowFilter where) {
         org.apache.iceberg.data.Record rec = org.apache.iceberg.data.GenericRecord.create(SCHEMA);
         rec.setField("k", 5L);
-        org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.data.Record> rows = IcebergWhereRowTest.apply(where,
-                where.filterFor(org.apache.iceberg.expressions.Expressions.lessThan("k", 0L)),
+        org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.data.Record> rows = IcebergWhereRowFilter.apply(
+                where, where.filterFor(org.apache.iceberg.expressions.Expressions.lessThan("k", 0L)),
                 org.apache.iceberg.io.CloseableIterable.withNoopClose(List.of(rec)));
         rows.forEach(x -> Assert.fail("the row must be dropped"));
         Assert.assertTrue(where.hasDropped());
