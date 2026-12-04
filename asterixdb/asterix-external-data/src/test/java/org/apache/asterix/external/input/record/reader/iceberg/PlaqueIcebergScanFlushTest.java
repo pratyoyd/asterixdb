@@ -86,6 +86,61 @@ public class PlaqueIcebergScanFlushTest {
         Assert.assertEquals(0, calls.get());
     }
 
+    @Test
+    public void aWhereTestAloneDoesNotSendEarly() throws Exception {
+        // the per-row WHERE test drops rows, but nothing above waits for news from this scan
+        AtomicInteger calls = new AtomicInteger();
+        IcebergFileRecordReader r = reader(true, false, calls, true);
+        r.setWhereRowTest(new IcebergWhereRowTest());
+        r.earlyFlushBeforeTask(1);
+        Assert.assertEquals(0, calls.get());
+    }
+
+    @Test
+    public void aWhereTestWithAFileCheckSendsEarly() throws Exception {
+        // a PLAQUE file check reads a bound the kept rows update; the WHERE test makes frames fill slowly
+        AtomicInteger calls = new AtomicInteger();
+        IcebergFileRecordReader r = reader(true, false, calls, true);
+        Map<String, String> c = new HashMap<>();
+        c.put(IcebergOptions.PLAQUE_SCAN_HANDLE, "h");
+        c.put(IcebergOptions.PLAQUE_SCAN_IS_MAX, "true");
+        c.put(IcebergOptions.PLAQUE_SCAN_FIELD, "k");
+        PlaqueIcebergScanFilter filter = PlaqueIcebergScanFilter.create(c, SCHEMA, context());
+        Assert.assertNotNull(filter);
+        r.setPlaqueScanFilter(filter);
+        IcebergWhereRowTest where = new IcebergWhereRowTest();
+        r.setWhereRowTest(where);
+        r.earlyFlushBeforeTask(1);
+        Assert.assertEquals("nothing dropped yet (for example no WHERE): frames fill as before", 0, calls.get());
+        dropOneRow(where);
+        r.earlyFlushBeforeTask(2);
+        Assert.assertEquals(1, calls.get());
+        // and not with the setting off
+        AtomicInteger off = new AtomicInteger();
+        IcebergFileRecordReader r2 = reader(false, false, off, true);
+        r2.setWhereRowTest(where);
+        r2.setPlaqueScanFilter(filter);
+        r2.earlyFlushBeforeTask(1);
+        Assert.assertEquals(0, off.get());
+    }
+
+    /** Runs one row with k = 5 through the WHERE test with k &lt; 0, so that it has dropped a row. */
+    private static void dropOneRow(IcebergWhereRowTest where) {
+        org.apache.iceberg.data.Record rec = org.apache.iceberg.data.GenericRecord.create(SCHEMA);
+        rec.setField("k", 5L);
+        org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.data.Record> rows = IcebergWhereRowTest.apply(where,
+                where.filterFor(org.apache.iceberg.expressions.Expressions.lessThan("k", 0L)),
+                org.apache.iceberg.io.CloseableIterable.withNoopClose(List.of(rec)));
+        rows.forEach(x -> Assert.fail("the row must be dropped"));
+        Assert.assertTrue(where.hasDropped());
+    }
+
+    private static IHyracksTaskContext context() {
+        IHyracksTaskContext ctx = Mockito.mock(IHyracksTaskContext.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(ctx.getJobletContext().getJobId()).thenReturn(JOB);
+        return ctx;
+    }
+
     private static IcebergFileRecordReader reader(boolean scanFlush, boolean rowTest, AtomicInteger calls, boolean sent)
             throws Exception {
         IcebergFileRecordReader r = new IcebergFileRecordReader(List.of(Mockito.mock(FileScanTask.class)), SCHEMA, null,

@@ -107,6 +107,8 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     private PlaqueIcebergDistinctScanFilter plaqueDistinctFilter;
     private PlaqueIcebergMultiScanFilter plaqueMultiFilter;
     private PlaqueIcebergRowTest plaqueRowTest;
+    // the per-row WHERE test (compiler.iceberg.rowfilter); null when off
+    private IcebergWhereRowTest whereRowTest;
     private int plaqueFilesSkipped;
     private int plaqueFilesFiltered;
     // files whose string bound, or the advancing bound, the two sort orders disagree on: read in full
@@ -199,14 +201,22 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
 
     /**
      * The file skip and row-group filter of a task read the bound when it is opened: before every task after the
-     * first, hand on the rows this reader kept so far, when it drops rows (row test, DISTINCT level 4).
+     * first, hand on the rows this reader kept so far, when it drops rows (row test, DISTINCT level 4, or the per-row
+     * WHERE test once it has dropped rows and a PLAQUE file check is on the scan).
      */
     void earlyFlushBeforeTask(int taskIndex) throws Exception {
         if (taskIndex > 0 && plaqueScanFlush && earlyFlush != null
-                && (plaqueRowTest != null || plaqueDistinctFilter != null && plaqueDistinctFilter.dropsRows())
+                && (plaqueRowTest != null || plaqueDistinctFilter != null && plaqueDistinctFilter.dropsRows()
+                        || whereRowTest != null && whereRowTest.hasDropped() && hasPlaqueFileCheck())
                 && earlyFlush.call()) {
             plaqueEarlySends++;
         }
+    }
+
+    /** Whether a PLAQUE check decides per file from a bound that the rows handed on update. */
+    private boolean hasPlaqueFileCheck() {
+        return plaqueScanFilter != null || plaqueGroupScanFilter != null || plaqueMultiFilter != null
+                || plaqueDistinctFilter != null;
     }
 
     long getPlaqueEarlySends() {
@@ -224,6 +234,10 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
 
     void setPlaqueRowTest(PlaqueIcebergRowTest plaqueRowTest) {
         this.plaqueRowTest = plaqueRowTest;
+    }
+
+    void setWhereRowTest(IcebergWhereRowTest whereRowTest) {
+        this.whereRowTest = whereRowTest;
     }
 
     private void initializeTable() throws CompilationException {
@@ -337,6 +351,9 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
     public void close() throws IOException {
         if (plaqueEarlySends > 0) {
             LOGGER.info("plaque scan early sends: {} (iceberg, {} tasks)", plaqueEarlySends, fileScanTasks.size());
+        }
+        if (whereRowTest != null) {
+            whereRowTest.report(fileScanTasks.size());
         }
         if (plaqueRowTest != null) {
             plaqueRowTest.report(fileScanTasks.size());
@@ -453,13 +470,16 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
         }
         // the manifest records the length, and not passing it costs a storage request per file to find it out
         InputFile inFile = readFileIo.newInputFile(task.file().location(), task.file().fileSizeInBytes());
+        // the per-row WHERE test's filter for this task, decided once whichever read path is taken
+        Expression whereFilter = whereRowTest == null ? null : whereRowTest.filterFor(task.residual());
 
         CloseableIterable<Record> prunedRead = null;
         try {
             prunedRead = openPrunedReadIfEligible(readFileIo, inFile, task, schemaAtSnapshot, projectedSchema,
                     variantProjectionPlan, variantProjectionPushdownWithDeletes, deleteCache, plaqueFilter);
             if (prunedRead != null) {
-                iterable = PlaqueIcebergRowTest.apply(plaqueRowTest, prunedRead);
+                iterable = PlaqueIcebergRowTest.apply(plaqueRowTest,
+                        IcebergWhereRowTest.apply(whereRowTest, whereFilter, prunedRead));
                 recordsIterator = iterable.iterator();
                 return;
             }
@@ -476,7 +496,8 @@ public class IcebergFileRecordReader implements IRecordReader<Record> {
                 ? openDistinctRead(inFile, task, projectedSchema, plaqueDistinctFilter, plaqueFilter)
                 : openStandardRead(readFileIo, inFile, task, schemaAtSnapshot, projectedSchema, deleteCache,
                         plaqueFilter);
-        iterable = PlaqueIcebergRowTest.apply(plaqueRowTest, iterable);
+        iterable = PlaqueIcebergRowTest.apply(plaqueRowTest,
+                IcebergWhereRowTest.apply(whereRowTest, whereFilter, iterable));
         recordsIterator = iterable.iterator();
     }
 

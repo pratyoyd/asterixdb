@@ -37,6 +37,7 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TimeZone;
 
+import org.apache.asterix.common.config.CompilerProperties;
 import org.apache.asterix.common.dataflow.ICcApplicationContext;
 import org.apache.asterix.common.exceptions.AsterixException;
 import org.apache.asterix.common.exceptions.CompilationException;
@@ -169,6 +170,9 @@ public class IcebergParquetRecordReaderFactory implements IIcebergRecordReaderFa
                     context.getTaskContext()));
             reader.setPlaqueRowTest(
                     PlaqueIcebergRowTest.create(originalConfiguration, schemaAtSnapshot, context.getTaskContext()));
+            if (Boolean.parseBoolean(originalConfiguration.get(CompilerProperties.COMPILER_ICEBERG_ROW_FILTER_KEY))) {
+                reader.setWhereRowTest(new IcebergWhereRowTest());
+            }
             reader.setPlaqueScanFlush(Boolean
                     .parseBoolean(originalConfiguration.get(ExternalDataConstants.IcebergOptions.PLAQUE_SCAN_FLUSH)));
             return reader;

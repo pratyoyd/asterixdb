@@ -189,8 +189,8 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
                     buildHandle, ((Enum<?>) combineOpObj).name(), ((Enum<?>) filterDirObj).name());
         }
 
-        boolean attached =
-                attachPageFilter(aggOp, aggOp.getInputs().get(0).getValue(), handle, isMax, filteredVar, true);
+        boolean attached = attachPageFilter(aggOp, aggOp.getInputs().get(0).getValue(), handle, isMax, filteredVar,
+                true, context.getPhysicalOptimizationConfig().getPlaqueScanFlush());
         if (context.getPhysicalOptimizationConfig().getPlaqueRowFilter()
                 && attachRowTest(aggOp.getInputs().get(0).getValue(), handle, isMax, filteredVar,
                         context.getPhysicalOptimizationConfig().getPlaqueScanFlush())) {
@@ -372,6 +372,7 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             }
             ext.setPlaqueScanFilter(handle, isMax, value.name);
             ext.setPlaqueScanGroupField(key.name);
+            ext.setPlaqueScanFlush(scanFlush);
             return true;
         }
         return false;
@@ -419,7 +420,8 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
             return false;
         }
 
-        return attachPageFilter(joinOp, joinOp.getInputs().get(0).getValue(), handle, isMax, filteredVar, false);
+        return attachPageFilter(joinOp, joinOp.getInputs().get(0).getValue(), handle, isMax, filteredVar, false,
+                context.getPhysicalOptimizationConfig().getPlaqueScanFlush());
     }
 
     private boolean handleTopKSort(Mutable<ILogicalOperator> opRef, IOptimizationContext context)
@@ -593,8 +595,8 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
     }
 
     private boolean attachPageFilter(AbstractLogicalOperator annotatedOp, ILogicalOperator root, String handle,
-            boolean isMax, LogicalVariable filteredVar, boolean throughLeftOuterJoin) {
-        if (attachExternalScanFilter(annotatedOp, root, handle, isMax, filteredVar)) {
+            boolean isMax, LogicalVariable filteredVar, boolean throughLeftOuterJoin, boolean scanFlush) {
+        if (attachExternalScanFilter(annotatedOp, root, handle, isMax, filteredVar, scanFlush)) {
             return true;
         }
         ScanField field = findColumnScanField(root, filteredVar, throughLeftOuterJoin);
@@ -618,13 +620,15 @@ public class PlaquePageFilterRule implements IAlgebraicRewriteRule {
      * can skip files and row groups that cannot beat the threshold.
      */
     private boolean attachExternalScanFilter(AbstractLogicalOperator annotatedOp, ILogicalOperator root, String handle,
-            boolean isMax, LogicalVariable filteredVar) {
+            boolean isMax, LogicalVariable filteredVar, boolean scanFlush) {
         String[] fieldName = new String[1];
         ExternalDatasetProjectionFiltrationInfo info = findIcebergScanInfo(root, filteredVar, fieldName);
         if (info == null) {
             return false;
         }
         info.setPlaqueScanFilter(handle, isMax, fieldName[0]);
+        // the reader sends early only when it drops rows (a row test, or the per-row WHERE test)
+        info.setPlaqueScanFlush(scanFlush);
         annotatedOp.getAnnotations().put("plaque-page-filter-set", true);
         return true;
     }

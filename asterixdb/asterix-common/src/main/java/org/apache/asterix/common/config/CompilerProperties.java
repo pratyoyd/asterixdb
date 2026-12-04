@@ -193,6 +193,10 @@ public class CompilerProperties extends AbstractProperties {
                 AlgebricksConfig.HASH_BASED_OR_THRESHOLD_DEFAULT,
                 "The number of disjunctions after which a hash-based approach is used for evaluating OR operation (-1 disables using the hash-based approach)"),
         COMPILER_PARQUET_FILESPLITS(BOOLEAN, false, "Enable/disable parquet file splits"),
+        COMPILER_ICEBERG_ROWFILTER(
+                BOOLEAN,
+                false,
+                "Iceberg scans: test each decoded row against the pushed-down WHERE and drop it before it is converted"),
         COMPILER_HDFS_SPLIT_PARALLELISM(
                 INTEGER,
                 Runtime.getRuntime().availableProcessors(),
@@ -416,6 +420,7 @@ public class CompilerProperties extends AbstractProperties {
     public static final int COMPILER_PARALLELISM_AS_STORAGE = 0;
     public static final String COMPILER_DELTALAKE_FILESPLITS_KEY = Option.COMPILER_DELTALAKE_FILESPLITS.ini();
     public static final String COMPILER_PARQUET_FILESPLITS_KEY = Option.COMPILER_PARQUET_FILESPLITS.ini();
+    public static final String COMPILER_ICEBERG_ROW_FILTER_KEY = Option.COMPILER_ICEBERG_ROWFILTER.ini();
     public static final String COMPILER_HDFS_SPLIT_PARALLELISM_KEY = Option.COMPILER_HDFS_SPLIT_PARALLELISM.ini();
 
     public CompilerProperties(PropertiesAccessor accessor) {
@@ -594,6 +599,10 @@ public class CompilerProperties extends AbstractProperties {
 
     public boolean isParquetFileSplitsEnabled() {
         return accessor.getBoolean(Option.COMPILER_PARQUET_FILESPLITS);
+    }
+
+    public boolean isIcebergRowFilter() {
+        return accessor.getBoolean(Option.COMPILER_ICEBERG_ROWFILTER);
     }
 
     public int getHdfsSplitParallelism() {
